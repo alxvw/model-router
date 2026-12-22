@@ -1,0 +1,17 @@
+# Local runtime state, secrets, and credentials
+/data/
+/opencode.json
+*.tmp
+*.key
+*.pem
+bootstrap-password.txt
+*.log
+/old/
+/.playwright-mcp/
+/.DS_Store
+
+# Built binaries
+/modelrouter
+/modelrouter-linux-armv7
+/modelrouter-linux-arm64
+/dist/

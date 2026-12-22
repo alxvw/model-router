@@ -1,0 +1,16 @@
+.git
+.gitignore
+.planning
+.playwright-mcp
+data
+opencode.json
+*.key
+*.pem
+*.tmp
+*.log
+bootstrap-password.txt
+modelrouter
+modelrouter-linux-armv7
+modelrouter-linux-arm64
+dist
+.DS_Store

@@ -1,0 +1,2522 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Model Router</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>
+:root{
+  color-scheme:light;
+  --paper:#f2eee4; --paper-raised:#faf7ef; --paper-sunk:#e9e4d7;
+  --ink:#1b1a17; --ink-soft:#57534a; --ink-faint:#857f72;
+  --rule:#d3ccbd; --rule-strong:#1b1a17;
+  --signal:#c8421a; --signal-hover:#a83412; --signal-ink:#fff9ef;
+  --accent:#b33a16;
+  --ok:#2c5f36; --ok-bg:#dcebd9; --warn:#7c5310; --warn-bg:#f0e2c0; --bad:#9b2c1b; --bad-bg:#f2d6cd;
+  --font-display:"Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua",Georgia,serif;
+  --font-sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  --radius:2px;
+}
+/* Theme selects the visual family (data-theme); mode selects light/dark
+   (data-mode="light"|"dark"; Auto is resolved by JS, including OS changes). */
+:root[data-theme="classic"][data-mode="dark"]{
+  color-scheme:dark;
+  --paper:#131311; --paper-raised:#1b1a18; --paper-sunk:#24231f;
+  --ink:#ece6d8; --ink-soft:#aaa496; --ink-faint:#7d776a;
+  --rule:#33312c; --rule-strong:#ece6d8;
+  --signal:#f0693a; --signal-hover:#ff8156; --signal-ink:#1b120c;
+  --accent:#f58b62;
+  --ok:#8fcf9c; --ok-bg:#17301e; --warn:#e3bd6b; --warn-bg:#33270f; --bad:#f09a86; --bad-bg:#3a1a13;
+}
+:root[data-theme="gruvbox"]{
+  color-scheme:light;
+  --paper:#fbf1c7; --paper-raised:#f9f5d7; --paper-sunk:#ebdbb2;
+  --ink:#3c3836; --ink-soft:#504945; --ink-faint:#7c6f64;
+  --rule:#d5c4a1; --rule-strong:#3c3836;
+  --signal:#d65d0e; --signal-hover:#af3a03; --signal-ink:#fbf1c7;
+  --accent:#b57614;
+  --ok:#79740e; --ok-bg:#e3dfb4; --warn:#b57614; --warn-bg:#f0e2b8; --bad:#9d0006; --bad-bg:#efd3c4;
+  --font-display:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;
+  --radius:4px;
+}
+:root[data-theme="gruvbox"][data-mode="dark"]{
+  color-scheme:dark;
+  --paper:#282828; --paper-raised:#3c3836; --paper-sunk:#504945;
+  --ink:#ebdbb2; --ink-soft:#d5c4a1; --ink-faint:#a89984;
+  --rule:#504945; --rule-strong:#ebdbb2;
+  --signal:#fe8019; --signal-hover:#fabd2f; --signal-ink:#1d2021;
+  --accent:#fabd2f;
+  --ok:#b8bb26; --ok-bg:#32361a; --warn:#fabd2f; --warn-bg:#3c3836; --bad:#fb4934; --bad-bg:#44211f;
+}
+:root[data-theme="material"]{
+  color-scheme:light;
+  --paper:#fef7ff; --paper-raised:#f7f2fa; --paper-sunk:#ece6f0;
+  --ink:#1d1b20; --ink-soft:#49454f; --ink-faint:#79747e;
+  --rule:#cac4d0; --rule-strong:#79747e;
+  --signal:#6750a4; --signal-hover:#5b458f; --signal-ink:#ffffff;
+  --accent:#625b71;
+  --ok:#146c2e; --ok-bg:#c4eed0; --warn:#7d5700; --warn-bg:#ffdea8; --bad:#b3261e; --bad-bg:#f9dedc;
+  --font-display:Roboto,system-ui,-apple-system,"Segoe UI",sans-serif;
+  --font-sans:Roboto,system-ui,-apple-system,"Segoe UI","Helvetica Neue",Arial,sans-serif;
+  --radius:12px;
+}
+:root[data-theme="material"][data-mode="dark"]{
+  color-scheme:dark;
+  --paper:#141218; --paper-raised:#211f26; --paper-sunk:#2b2930;
+  --ink:#e6e0e9; --ink-soft:#cac4d0; --ink-faint:#938f99;
+  --rule:#49454f; --rule-strong:#938f99;
+  --signal:#d0bcff; --signal-hover:#eaddff; --signal-ink:#381e72;
+  --accent:#ccc2dc;
+  --ok:#8bd8a0; --ok-bg:#1c3a25; --warn:#f3c06b; --warn-bg:#3b2d14; --bad:#f2b8b5; --bad-bg:#4a1f1b;
+}
+:root[data-theme="liquid-glass"]{
+  color-scheme:light;
+  --paper:#f5f5f7; --paper-raised:#ffffff; --paper-sunk:#e8e8ee;
+  --ink:#1d1d1f; --ink-soft:#4f4f56; --ink-faint:#7c7c85;
+  --rule:rgba(60,60,67,.18); --rule-strong:rgba(60,60,67,.34);
+  --signal:#007aff; --signal-hover:#0066d6; --signal-ink:#ffffff;
+  --accent:#5856d6;
+  --ok:#248a3d; --ok-bg:rgba(52,199,89,.16); --warn:#a05a00; --warn-bg:rgba(255,204,0,.22); --bad:#d70015; --bad-bg:rgba(255,59,48,.14);
+  --font-display:-apple-system,BlinkMacSystemFont,"SF Pro Display","Helvetica Neue",system-ui,sans-serif;
+  --font-sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",system-ui,sans-serif;
+  --font-mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;
+  --radius:14px;
+  --glass-highlight:rgba(255,255,255,.75);
+  --glass-panel-shadow:0 18px 46px rgba(31,38,60,.14),inset 0 1px 0 var(--glass-highlight);
+  --glass-nav-shadow:0 12px 34px rgba(31,38,60,.14),inset 0 1px 0 var(--glass-highlight);
+  --glass-danger:#d70015;
+}
+:root[data-theme="liquid-glass"][data-mode="dark"]{
+  color-scheme:dark;
+  --paper:#080b14; --paper-raised:#1a1f32; --paper-sunk:#242b44;
+  --ink:#f5f5f7; --ink-soft:#c9c9d4; --ink-faint:#9494a3;
+  --rule:rgba(255,255,255,.16); --rule-strong:rgba(255,255,255,.34);
+  --signal:#0a84ff; --signal-hover:#409cff; --signal-ink:#ffffff;
+  --accent:#64d2ff;
+  --ok:#30d158; --ok-bg:rgba(48,209,88,.16); --warn:#ffd60a; --warn-bg:rgba(255,214,10,.16); --bad:#ff453a; --bad-bg:rgba(255,69,58,.18);
+  --glass-highlight:rgba(255,255,255,.16);
+  --glass-panel-shadow:0 20px 50px rgba(0,0,0,.32),inset 0 1px 0 var(--glass-highlight);
+  --glass-nav-shadow:0 18px 44px rgba(0,0,0,.36),inset 0 1px 0 var(--glass-highlight);
+  --glass-danger:#ff8a80;
+}
+*{box-sizing:border-box}
+html,body{overflow-x:clip}
+body{margin:0;font:15px/1.55 var(--font-sans);background:var(--paper);color:var(--ink)}
+[hidden]{display:none!important}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.skip{position:absolute;left:-9999px;top:0;background:var(--ink);color:var(--paper-raised);padding:8px 12px;z-index:30}
+.skip:focus{left:12px;top:12px}
+.masthead{position:sticky;top:0;z-index:10;background:var(--paper);border-bottom:1px solid var(--rule-strong)}
+.mast-glass{position:relative}
+.mast-inner{max-width:1120px;margin:0 auto;padding:15px 24px 8px;display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;min-width:0}
+.mark{display:grid;place-items:center;width:34px;height:34px;border:1px solid var(--rule-strong);border-radius:var(--radius);font:600 12px/1 var(--font-mono);color:var(--ink)}
+.wordmark{font-family:var(--font-display);font-weight:600;font-size:19px;line-height:1.1}
+.wordmark small{display:block;font-family:var(--font-sans);font-weight:400;font-size:11.5px;color:var(--ink-soft);margin-top:2px}
+.session{display:flex;align-items:center;gap:10px}
+.who{font-family:var(--font-mono);font-size:12px;color:var(--ink-soft);display:flex;align-items:center;gap:7px;min-width:0}
+.logout-form{display:flex;margin:0}
+.btn.session-card{display:inline-flex;align-items:center;gap:8px;height:30px;padding:0 9px;border-color:var(--rule);color:var(--ink-soft)}
+.btn.session-card svg{width:16px;height:16px;display:block;flex:none}
+.btn.session-card:hover .who{color:var(--paper-raised)}
+.tabs{max-width:1120px;margin:0 auto;padding:2px 12px 0;display:flex;gap:0;overflow-x:auto}
+.tab{appearance:none;background:transparent;border:0;border-bottom:2px solid transparent;color:var(--ink-soft);font:inherit;font-size:14px;padding:9px 12px 10px;cursor:pointer;white-space:nowrap;border-radius:0;transition:color .15s,border-color .18s}
+.tab:hover{color:var(--ink)}
+.tab[aria-current="page"]{color:var(--ink);border-bottom-color:var(--signal);font-weight:600}
+main{max-width:1120px;margin:0 auto;padding:30px 24px 76px}
+/* The Models table has 7 columns and long model ids: give that view a wider
+   canvas and keep model ids on one line so they fit. Masthead/navigation stay
+   the same width as every other view. */
+body[data-view="models"] main{max-width:1560px}
+#modelList .table-wrap > table{min-width:1180px}
+#modelList .copy{white-space:nowrap;overflow-wrap:normal;max-width:none}
+.view-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;border-bottom:1px solid var(--rule-strong);padding-bottom:12px;margin-bottom:22px}
+.view-head h1{font-family:var(--font-display);font-weight:600;font-size:clamp(28px,3.2vw,38px);line-height:1.05;margin:0;overflow-wrap:break-word;min-width:0}
+.view-head .lede{color:var(--ink-soft);font-size:13.5px;margin:6px 0 0;max-width:72ch}
+.view-actions{display:flex;flex-direction:column;align-items:flex-end;gap:6px;max-width:360px}
+.bench-warn{color:var(--bad);font-size:12px;line-height:1.4;margin:0;text-align:right}
+.head-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.ledger{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));border:1px solid var(--rule-strong);border-radius:var(--radius);background:var(--paper-raised);margin-bottom:22px}
+.stat{padding:17px 20px 15px;min-width:0}
+.stat + .stat{border-left:1px solid var(--rule)}
+.stat .k{display:block;font-size:12.5px;color:var(--ink-soft);margin-bottom:5px}
+.stat .v{display:block;font-family:var(--font-display);font-weight:600;font-size:clamp(30px,3.4vw,40px);line-height:1.05;font-variant-numeric:lining-nums tabular-nums;overflow-wrap:break-word}
+.stat .s{display:block;font-size:12.5px;color:var(--ink-faint);margin-top:5px;min-height:18px}
+.block{background:var(--paper-raised);border:1px solid var(--rule);border-radius:var(--radius);margin-bottom:22px}
+.cols-2 .block{margin-bottom:0}
+.cols-2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:22px;margin-bottom:22px;--rank-name:132px;--rank-meta:148px}
+.block-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:13px 18px;border-bottom:1px solid var(--rule)}
+.block-head h2{font-size:14.5px;font-weight:600;margin:0}
+.block-head .note,.note{font-size:12.5px;color:var(--ink-soft);margin:0}
+.block-body{padding:18px}
+.block-note{padding:12px 18px 0;margin:0;font-size:12.5px;color:var(--ink-soft)}
+/* Provider groups in the key list: a clear heading row per provider (accent
+   tick + name + key count) separated by a thin rule — noticeable, not loud. */
+.provider-group{margin:0}
+.provider-group + .provider-group{border-top:1px solid var(--rule);margin-top:10px}
+.provider-head{display:flex;align-items:baseline;justify-content:space-between;gap:6px 14px;flex-wrap:wrap;padding:14px 18px 2px}
+.provider-head h3{display:flex;align-items:center;gap:8px;margin:0;font-family:var(--font-sans);font-weight:600;font-size:15px;line-height:1.25;color:var(--ink)}
+.provider-head h3::before{content:"";width:7px;height:7px;background:var(--signal);border-radius:1px;flex:none}
+.provider-meta{font-family:var(--font-mono);font-size:11.5px;color:var(--ink-soft);white-space:nowrap}
+.chart-wrap{padding:14px 18px 10px}
+canvas{width:100%;height:190px;display:block}
+.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;align-items:end}
+.field{display:flex;flex-direction:column;gap:5px;font-size:12.5px;color:var(--ink-soft);min-width:0}
+.field.check{flex-direction:row;align-items:center;gap:7px;padding-bottom:8px}
+.field.check input{width:auto}
+.field-label{display:block}
+input,select,textarea{background:var(--paper);color:var(--ink);border:1px solid var(--rule);border-radius:var(--radius);padding:8px 10px;font:inherit;font-size:14px;min-width:0;transition:border-color .15s}
+input:hover,select:hover,textarea:hover{border-color:var(--ink-faint)}
+select:invalid{color:var(--ink-faint)}
+select.roleSel{padding:3px 7px;font-size:12.5px}
+input:focus-visible,select:focus-visible,textarea:focus-visible,button:focus-visible,.copy:focus-visible,a:focus-visible{outline:2px solid var(--signal);outline-offset:1px}
+/* Custom HTML dropdown with optional search (replaces native browser selects). */
+.hselect{position:relative;min-width:0}
+.hselect-trigger{appearance:none;width:100%;min-height:38px;display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--paper);color:var(--ink);border:1px solid var(--rule);border-radius:var(--radius);padding:8px 10px;font:inherit;font-size:14px;text-align:left;cursor:pointer;min-width:0;transition:border-color .15s}
+.hselect-trigger:hover{border-color:var(--ink-faint)}
+.hselect.open .hselect-trigger{border-color:var(--signal)}
+.hselect-value{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.hselect-placeholder{color:var(--ink-faint)}
+.hselect-caret{width:0;height:0;border-left:4px solid transparent;border-right:4px solid transparent;border-top:5px solid var(--ink-soft);flex:none;transition:transform .12s}
+.hselect.open .hselect-caret{transform:rotate(180deg)}
+.hselect.compact .hselect-trigger{min-height:0;padding:3px 8px;font-size:12.5px}
+.hselect-panel{position:fixed;z-index:1200;background:var(--paper-raised);color:var(--ink);border:1px solid var(--rule-strong);border-radius:8px;box-shadow:0 16px 44px rgba(0,0,0,.32);display:flex;flex-direction:column;overflow:hidden;min-width:120px}
+.hselect-panel[hidden]{display:none}
+.hselect-search{padding:8px;border-bottom:1px solid var(--rule);background:var(--paper-raised)}
+.hselect-search input{width:100%;padding:6px 8px;font-size:13px;border-radius:6px}
+.hselect-list{overflow-y:auto;max-height:min(320px,52vh);padding:4px;display:flex;flex-direction:column;gap:1px;outline:none}
+.hselect-opt{appearance:none;border:0;background:transparent;color:var(--ink);font:inherit;font-size:13.5px;line-height:1.35;text-align:left;padding:7px 9px;border-radius:6px;cursor:pointer;display:flex;flex-direction:column;gap:1px;width:100%}
+.hselect-opt:hover,.hselect-opt.active{background:var(--paper-sunk)}
+.hselect-opt[aria-selected="true"]{color:var(--signal);font-weight:600}
+.hselect-opt-sub{font-family:var(--font-mono);font-size:11px;color:var(--ink-soft);font-weight:400;overflow-wrap:anywhere}
+.hselect-empty{padding:10px 9px;color:var(--ink-soft);font-size:12.5px}
+textarea{min-height:120px;resize:vertical;width:100%;line-height:1.5}
+.form-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.btn{appearance:none;font:inherit;font-size:13px;font-weight:500;padding:7px 12px;border:1px solid var(--ink);border-radius:var(--radius);background:transparent;color:var(--ink);cursor:pointer;white-space:nowrap;transition:background-color .14s,color .14s,border-color .14s,transform .07s}
+.btn:hover{background:var(--ink);color:var(--paper-raised)}
+.btn:active:not(:disabled){transform:translateY(1px)}
+.btn.primary{background:var(--signal);border-color:var(--signal);color:var(--signal-ink);font-weight:600}
+.btn.primary:hover{background:var(--signal-hover);border-color:var(--signal-hover)}
+.btn.ghost{border-color:var(--rule);color:var(--ink-soft)}
+.btn.ghost:hover{background:var(--ink);border-color:var(--ink);color:var(--paper-raised)}
+.btn.danger{border-color:var(--rule);color:var(--bad)}
+.btn.danger:hover{background:var(--bad-bg);border-color:var(--bad);color:var(--bad)}
+.btn.small{padding:3px 8px;font-size:12px}
+.btn.icon-btn{padding:0;width:30px;height:30px;display:inline-flex;align-items:center;justify-content:center}
+.btn.icon-btn svg,.icon-svg{width:16px;height:16px;display:block}
+.btn:disabled{opacity:.45;cursor:default}
+.hint{font-size:12.5px;color:var(--ink-soft);margin:0 0 14px;max-width:78ch}
+.table-wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+caption{text-align:left;font-size:12.5px;font-weight:500;color:var(--ink-soft);padding:12px 18px 8px}
+th{font-weight:500;font-size:12px;color:var(--ink-soft);text-align:left;padding:9px 12px 8px 0;border-bottom:1px solid var(--rule);white-space:nowrap}
+.sort-btn{appearance:none;background:transparent;border:0;padding:0;margin:0;font:inherit;color:inherit;cursor:pointer;display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
+.sort-btn:hover,.sort-btn.active{color:var(--ink)}
+.sort-btn.active{font-weight:600}
+.sort-btn:focus-visible{outline:2px solid var(--signal);outline-offset:2px}
+.sort-ind{font-size:9px;line-height:1;opacity:.5}
+.sort-btn:hover .sort-ind{opacity:.85}
+.sort-btn.active .sort-ind{opacity:1;color:var(--signal)}
+td{padding:11px 12px 11px 0;border-top:1px solid var(--rule);vertical-align:top}
+tbody tr:first-child td{border-top:0}
+th:first-child,td:first-child{padding-left:18px}
+th:last-child,td:last-child{padding-right:18px}
+.empty{padding:16px 18px;margin:0;color:var(--ink-soft);font-size:13px}
+.num{font-family:var(--font-mono);font-size:12px;font-variant-numeric:tabular-nums}
+.mono{font-family:var(--font-mono);font-size:12px}
+.sub{display:block;font-size:12px;color:var(--ink-soft);margin-top:2px;overflow-wrap:break-word}
+.nowrap{white-space:nowrap}
+.err-text{color:var(--bad);font-size:12px;overflow-wrap:anywhere}
+.tag{display:inline-block;font-size:11.5px;font-weight:500;padding:1px 7px;border-radius:var(--radius);white-space:nowrap}
+.tag.ok{background:var(--ok-bg);color:var(--ok)}
+.tag.neutral{background:var(--paper-sunk);color:var(--ink-soft)}
+tbody tr.model-hidden td{opacity:.45}
+tbody tr.model-hidden td:last-child{opacity:1}
+.tag.warn{background:var(--warn-bg);color:var(--warn)}
+.tag.bad{background:var(--bad-bg);color:var(--bad)}
+.meter{display:inline-block;width:78px;height:5px;background:var(--paper-sunk);vertical-align:middle;overflow:hidden}
+.meter>i{display:block;height:100%;background:var(--ink-soft);transition:width .35s cubic-bezier(.2,.7,.2,1)}
+.meter.warn>i{background:var(--warn)}
+.meter.bad>i{background:var(--bad)}
+.meter-text{font-family:var(--font-mono);font-size:11.5px;color:var(--ink-soft);margin-left:7px;white-space:nowrap}
+.actions{display:flex;flex-wrap:wrap;gap:5px}
+.model-name-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.exp-btn{appearance:none;display:inline-grid;place-items:center;width:20px;height:20px;padding:0;border:1px solid var(--rule);border-radius:var(--radius);background:transparent;color:var(--ink-soft);font:inherit;font-size:11px;line-height:1;cursor:pointer;flex:none;transition:border-color .12s,color .12s,background-color .12s}
+.exp-btn:hover{border-color:var(--ink);color:var(--ink);background:var(--paper-sunk)}
+.bench-detail td{padding:0 18px 14px;border-top:0;background:var(--paper-sunk)}
+.bench-panel{padding:12px 14px;border:1px solid var(--rule);border-left:3px solid var(--signal);border-radius:var(--radius);background:var(--paper-raised)}
+.bench-panel-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;font-size:12.5px}
+.bench-panel-head strong{font-weight:600}
+.bench-table{width:100%;border-collapse:collapse;font-size:12.5px}
+.bench-table th{font-size:11px;color:var(--ink-soft);text-align:left;padding:4px 12px 4px 0;border-bottom:1px solid var(--rule);white-space:nowrap}
+.bench-table td{padding:7px 12px 7px 0;border-top:1px solid var(--rule);vertical-align:middle}
+.bench-table tbody tr:first-child td{border-top:0}
+.bench-table th:first-child,.bench-table td:first-child{padding-left:0}
+.bench-table th:last-child,.bench-table td:last-child{padding-right:0}
+.bench-table tr.bench-missing td{color:var(--ink-faint)}
+.bench-speed{font-family:var(--font-mono);font-size:13px;font-weight:600}
+.bench-bar{display:inline-block;width:74px;height:5px;background:var(--paper-sunk);vertical-align:middle;margin-right:7px;overflow:hidden;border-radius:1px}
+.bench-bar>i{display:block;height:100%;background:var(--signal)}
+.bench-table tr.bench-missing .bench-bar{display:none}
+/* Fixed name + meta columns (set on .cols-2) so the bar track sits in the
+   same column on every row and lines up vertically across both dashboard lists. */
+.rank-row{display:grid;grid-template-columns:var(--rank-name,132px) minmax(0,1fr) var(--rank-meta,148px);gap:10px;align-items:center;padding:9px 18px;border-top:1px solid var(--rule);font-size:13px}
+.rank-row:first-child{border-top:0}
+.rank-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rank-track{height:5px;background:var(--paper-sunk)}
+.rank-fill{display:block;height:100%;background:var(--signal);transition:width .35s cubic-bezier(.2,.7,.2,1)}
+.rank-meta{font-family:var(--font-mono);font-size:11.5px;color:var(--ink-soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right}
+.copy{appearance:none;font-family:var(--font-mono);font-size:12px;color:var(--ink);background:var(--paper-sunk);border:1px solid var(--rule);border-radius:var(--radius);padding:2px 7px;cursor:pointer;text-align:left;max-width:100%;overflow-wrap:anywhere;transition:border-color .12s,background-color .12s}
+.copy:hover{border-color:var(--ink)}
+.key-banner{display:flex;flex-wrap:wrap;gap:10px;align-items:center;border:1px solid var(--rule-strong);border-left:4px solid var(--signal);background:var(--paper-raised);border-radius:var(--radius);padding:13px 16px;margin-bottom:22px}
+.key-banner .kb-label{font-size:13px;color:var(--ink-soft)}
+.key-banner code{font-family:var(--font-mono);font-size:12.5px;background:var(--paper-sunk);padding:4px 8px;border-radius:var(--radius);overflow-wrap:anywhere;max-width:100%}
+.endpoint-row{display:grid;grid-template-columns:104px minmax(0,1fr) auto;gap:12px;align-items:center;padding:10px 0;border-top:1px solid var(--rule);font-size:13px}
+.endpoint-row:first-child{border-top:0;padding-top:0}
+.endpoint-row:last-child{padding-bottom:0}
+.endpoint-k{color:var(--ink-soft);font-size:12.5px}
+.endpoint-row code{font-family:var(--font-mono);font-size:12.5px;overflow-wrap:anywhere}
+.toast{position:fixed;left:24px;bottom:24px;z-index:20;background:var(--ink);color:var(--paper-raised);padding:10px 14px;border-radius:var(--radius);font-size:13px;max-width:380px;border-left:3px solid var(--signal)}
+.toast.error{border-left-color:var(--bad)}
+dialog.ui-dialog{border:1px solid var(--rule-strong);border-radius:var(--radius);background:var(--paper-raised);color:var(--ink);padding:0;width:min(440px,calc(100vw - 32px));max-width:440px;box-shadow:0 18px 60px rgba(0,0,0,.45);font:inherit;overflow:hidden}
+dialog.ui-dialog::backdrop{background:rgba(0,0,0,.55)}
+dialog.ui-dialog[open]{animation:dialog-in .16s cubic-bezier(.2,.7,.2,1)}
+.ui-dialog-body{padding:16px 18px 14px}
+.dialog-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:8px}
+.dialog-head h2{font-family:var(--font-display);font-weight:600;font-size:19px;line-height:1.2;margin:0;min-width:0;overflow-wrap:break-word}
+.dialog-x{appearance:none;background:transparent;border:1px solid transparent;border-radius:var(--radius);color:var(--ink-soft);font:inherit;font-size:18px;line-height:1;width:26px;height:26px;padding:0;cursor:pointer;flex:none}
+.dialog-x:hover{color:var(--ink);border-color:var(--rule);background:var(--paper-sunk)}
+.dialog-body{font-size:13.5px;line-height:1.5;color:var(--ink-soft);margin:0 0 16px;white-space:pre-line}
+.dialog-body p{margin:0}
+.dialog-body .field{margin-top:10px;color:var(--ink-soft)}
+.dialog-body input{width:100%;margin-top:4px}
+.dialog-body input[readonly]{font-family:var(--font-mono);font-size:12.5px}
+.dialog-actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+.play-grid{display:grid;grid-template-columns:minmax(0,.92fr) minmax(0,1.08fr);gap:22px}
+.play-grid .block{margin-bottom:0}
+pre{margin:0;padding:16px 18px;font-family:var(--font-mono);font-size:12.5px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;min-height:260px;color:var(--ink)}
+.mt-12{margin-top:12px}
+.mt-14{margin-top:14px}
+.filter-row{max-width:340px}
+.write-note{font-size:12.5px;color:var(--ink-soft);margin:0 0 12px;max-width:60ch}
+@media (max-width:820px){
+  .cols-2,.play-grid{grid-template-columns:minmax(0,1fr)}
+  .view-actions{align-items:flex-start;max-width:none}
+  .bench-warn{text-align:left}
+  .cols-2{--rank-name:92px;--rank-meta:118px}
+  .ledger{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .stat:nth-child(odd){border-left:0}
+  .stat:nth-child(n+3){border-top:1px solid var(--rule)}
+  main{padding:22px 16px 60px}
+  .mast-inner{padding:12px 16px 8px}
+  .block-head,.block-body,.form-grid{padding-left:14px;padding-right:14px}
+  .endpoint-row{grid-template-columns:1fr auto}
+  .endpoint-k{grid-column:1 / -1;margin-bottom:-4px}
+  .rank-row{padding-left:14px;padding-right:14px}
+  th:first-child,td:first-child{padding-left:14px}
+  th:last-child,td:last-child{padding-right:14px}
+  caption,.empty{padding-left:14px;padding-right:14px}
+  .provider-head{padding:12px 14px 2px}
+  pre{padding:14px}
+}
+/* ---------- Material Design 3 themes (light + dark) ---------- */
+:root[data-theme^="material"] .masthead{background:var(--paper-raised);border-bottom:1px solid var(--rule)}
+:root[data-theme^="material"] .block,:root[data-theme^="material"] .ledger{background:var(--paper-raised);border-color:transparent;border-radius:16px;box-shadow:0 1px 2px rgba(0,0,0,.08),0 2px 6px 2px rgba(29,27,32,.06)}
+:root[data-theme^="material"] .key-banner{border:0;border-radius:16px;background:var(--paper-raised);box-shadow:0 1px 2px rgba(0,0,0,.08),0 2px 6px 2px rgba(29,27,32,.06)}
+:root[data-theme^="material"] .tab{border-bottom:0;border-radius:999px;padding:7px 15px 8px;margin:4px 2px}
+:root[data-theme^="material"] .tab:hover{background:var(--paper-sunk);color:var(--ink)}
+:root[data-theme^="material"] .tab[aria-current="page"]{background:var(--paper-sunk);background:color-mix(in srgb,var(--signal) 18%,var(--paper-raised));color:var(--signal);color:color-mix(in srgb,var(--signal) 82%,var(--ink))}
+:root[data-theme^="material"] input,:root[data-theme^="material"] select,:root[data-theme^="material"] textarea{border-color:var(--rule-strong);border-radius:8px;background:var(--paper)}
+:root[data-theme^="material"] .hselect-trigger{border-color:var(--rule-strong);border-radius:8px;background:var(--paper)}
+:root[data-theme^="material"] .hselect-panel{border:0;border-radius:14px;box-shadow:0 8px 28px rgba(0,0,0,.28)}
+:root[data-theme^="material"] .btn{border-radius:999px;padding:8px 16px;border-color:var(--rule-strong);font-weight:500}
+:root[data-theme^="material"] .btn.small{padding:4px 11px}
+:root[data-theme^="material"] .btn.ghost{border-color:transparent;color:var(--signal)}
+:root[data-theme^="material"] .btn.ghost:hover{background:var(--paper-sunk);color:var(--ink)}
+:root[data-theme^="material"] .btn.danger{border-color:transparent;color:var(--bad)}
+:root[data-theme^="material"] .btn.danger:hover{background:var(--bad-bg);border-color:transparent;color:var(--bad)}
+:root[data-theme^="material"] .btn.primary{border-color:transparent}
+:root[data-theme^="material"] .btn.icon-btn{padding:0;width:34px;height:34px;border-color:transparent;background:transparent;color:var(--ink-soft)}
+:root[data-theme^="material"] .btn.icon-btn:hover{background:var(--paper-sunk);color:var(--ink)}
+:root[data-theme^="material"] .btn.session-card:hover .who{color:var(--ink)}
+:root[data-theme^="material"] .tag{border-radius:8px}
+:root[data-theme^="material"] .toast{border-radius:14px;border-left:0;box-shadow:0 6px 20px rgba(0,0,0,.25)}
+:root[data-theme^="material"] dialog.ui-dialog{border:0;border-radius:28px;box-shadow:0 8px 28px rgba(0,0,0,.28)}
+:root[data-theme^="material"] .dialog-x{border-radius:50%}
+:root[data-theme^="material"] .view-head h1{font-weight:500;letter-spacing:-.01em}
+:root[data-theme^="material"] .stat .v{font-weight:500}
+
+/* ---------- Gruvbox theme ---------- */
+:root[data-theme="gruvbox"] .masthead{background:var(--paper-raised)}
+:root[data-theme="gruvbox"] .tab[aria-current="page"]{border-bottom-color:var(--signal)}
+:root[data-theme="gruvbox"] .block,:root[data-theme="gruvbox"] .ledger{box-shadow:3px 3px 0 rgba(0,0,0,.22)}
+:root[data-theme="gruvbox"] .btn{font-family:var(--font-display);font-weight:600}
+
+/* ---------- Liquid Glass theme (Apple-inspired, light + dark modes) ---------- */
+:root[data-theme="liquid-glass"][data-mode="light"] body{
+  background:
+    radial-gradient(1100px 750px at 8% -5%, rgba(0,122,255,.26), transparent 62%),
+    radial-gradient(950px 760px at 96% 4%, rgba(175,82,222,.2), transparent 60%),
+    radial-gradient(850px 700px at 48% 108%, rgba(255,55,95,.14), transparent 62%),
+    var(--paper);
+  background-attachment:fixed;
+  color:var(--ink);
+}
+:root[data-theme="liquid-glass"][data-mode="dark"] body{
+  background:
+    radial-gradient(1100px 750px at 8% -5%, rgba(10,132,255,.58), transparent 62%),
+    radial-gradient(950px 760px at 96% 4%, rgba(191,90,242,.5), transparent 60%),
+    radial-gradient(850px 700px at 48% 108%, rgba(255,55,95,.34), transparent 62%),
+    var(--paper);
+  background-attachment:fixed;
+  color:var(--ink);
+}
+:root[data-theme^="liquid-glass"] .masthead{background:transparent;border-bottom:0;padding:10px 12px 6px}
+:root[data-theme^="liquid-glass"] .mast-glass{position:relative;z-index:1;border-radius:24px;padding:4px 6px 2px;background:var(--paper-raised);background:color-mix(in srgb,var(--paper-raised) 20%,transparent);border:1px solid color-mix(in srgb,var(--ink) 16%,transparent);box-shadow:var(--glass-nav-shadow);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px)}
+:root[data-theme^="liquid-glass"] .mast-inner{padding:10px 20px 5px}
+:root[data-theme^="liquid-glass"] .tabs{padding:0 10px 5px;gap:3px}
+:root[data-theme^="liquid-glass"] .tab{border-bottom:0;border-radius:999px;padding:7px 12px 8px}
+:root[data-theme^="liquid-glass"] .tab:hover{background:color-mix(in srgb,var(--ink) 7%,transparent);color:var(--ink)}
+:root[data-theme^="liquid-glass"] .tab[aria-current="page"]{background:color-mix(in srgb,var(--ink) 12%,transparent);box-shadow:inset 0 1px 0 var(--glass-highlight);color:var(--ink)}
+:root[data-theme^="liquid-glass"] .block,
+:root[data-theme^="liquid-glass"] .ledger,
+:root[data-theme^="liquid-glass"] .key-banner,
+:root[data-theme^="liquid-glass"] dialog.ui-dialog,
+:root[data-theme^="liquid-glass"] .toast{
+  background:var(--paper-raised);
+  background:color-mix(in srgb,var(--paper-raised) 62%,transparent);
+  border:1px solid color-mix(in srgb,var(--ink) 14%,transparent);
+  border-radius:22px;
+  box-shadow:var(--glass-panel-shadow);
+  -webkit-backdrop-filter:blur(18px);
+  backdrop-filter:blur(18px);
+}
+:root[data-theme^="liquid-glass"] .toast{border-radius:16px;color:var(--ink)}
+:root[data-theme^="liquid-glass"] input,
+:root[data-theme^="liquid-glass"] select,
+:root[data-theme^="liquid-glass"] textarea{background:var(--paper);background:color-mix(in srgb,var(--paper) 42%,transparent);border-color:color-mix(in srgb,var(--ink) 16%,transparent);border-radius:12px;color:var(--ink)}
+:root[data-theme^="liquid-glass"] input::placeholder{color:var(--ink-faint)}
+:root[data-theme^="liquid-glass"] .hselect-trigger{background:var(--paper);background:color-mix(in srgb,var(--paper) 42%,transparent);border-color:color-mix(in srgb,var(--ink) 16%,transparent);border-radius:12px;color:var(--ink)}
+:root[data-theme^="liquid-glass"] .hselect-panel{background:var(--paper-raised);background:color-mix(in srgb,var(--paper-raised) 88%,transparent);border-color:color-mix(in srgb,var(--ink) 16%,transparent);border-radius:16px;-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px)}
+:root[data-theme^="liquid-glass"] .hselect-search{background:transparent;border-color:color-mix(in srgb,var(--ink) 12%,transparent)}
+:root[data-theme^="liquid-glass"] .hselect-search input{background:color-mix(in srgb,var(--paper) 42%,transparent);border-color:color-mix(in srgb,var(--ink) 16%,transparent);border-radius:10px;color:var(--ink)}
+:root[data-theme^="liquid-glass"] .hselect-opt:hover,:root[data-theme^="liquid-glass"] .hselect-opt.active{background:color-mix(in srgb,var(--ink) 10%,transparent)}
+:root[data-theme^="liquid-glass"] .btn{border-radius:999px;border-color:color-mix(in srgb,var(--ink) 18%,transparent);background:color-mix(in srgb,var(--paper-raised) 42%,transparent);color:var(--ink);padding:7px 14px}
+:root[data-theme^="liquid-glass"] .btn.small{padding:4px 11px}
+:root[data-theme^="liquid-glass"] .btn:hover{background:color-mix(in srgb,var(--ink) 14%,transparent);border-color:color-mix(in srgb,var(--ink) 28%,transparent);color:var(--ink)}
+:root[data-theme^="liquid-glass"] .btn.primary{background:var(--signal);border-color:transparent;color:var(--signal-ink);box-shadow:0 6px 18px color-mix(in srgb,var(--signal) 38%,transparent)}
+:root[data-theme^="liquid-glass"] .btn.primary:hover{background:var(--signal-hover);border-color:transparent;color:var(--signal-ink)}
+:root[data-theme^="liquid-glass"] .btn.ghost{background:color-mix(in srgb,var(--paper-raised) 36%,transparent);border-color:color-mix(in srgb,var(--ink) 14%,transparent);color:var(--ink-soft)}
+:root[data-theme^="liquid-glass"] .btn.ghost:hover{background:color-mix(in srgb,var(--ink) 12%,transparent);border-color:color-mix(in srgb,var(--ink) 26%,transparent);color:var(--ink)}
+:root[data-theme^="liquid-glass"] .btn.icon-btn{padding:0;width:34px;height:34px;border-color:color-mix(in srgb,var(--ink) 16%,transparent);background:color-mix(in srgb,var(--paper-raised) 36%,transparent);color:var(--ink)}
+:root[data-theme^="liquid-glass"] .btn.icon-btn:hover{background:color-mix(in srgb,var(--ink) 14%,transparent);border-color:color-mix(in srgb,var(--ink) 28%,transparent);color:var(--ink)}
+:root[data-theme^="liquid-glass"] .btn.session-card:hover .who{color:var(--ink)}
+:root[data-theme^="liquid-glass"] .btn.danger{border-color:color-mix(in srgb,var(--glass-danger) 45%,transparent);color:var(--glass-danger);background:color-mix(in srgb,var(--glass-danger) 10%,transparent)}
+:root[data-theme^="liquid-glass"] .btn.danger:hover{background:color-mix(in srgb,var(--glass-danger) 22%,transparent);border-color:color-mix(in srgb,var(--glass-danger) 65%,transparent);color:var(--glass-danger)}
+:root[data-theme^="liquid-glass"] .tag{border-radius:999px}
+:root[data-theme^="liquid-glass"] .copy{border-radius:10px;background:color-mix(in srgb,var(--paper) 38%,transparent);border-color:color-mix(in srgb,var(--ink) 15%,transparent);color:var(--ink)}
+:root[data-theme^="liquid-glass"] .meter,:root[data-theme^="liquid-glass"] .rank-track,:root[data-theme^="liquid-glass"] .bench-bar{background:color-mix(in srgb,var(--ink) 14%,transparent)}
+:root[data-theme^="liquid-glass"] .meter>i,:root[data-theme^="liquid-glass"] .rank-fill,:root[data-theme^="liquid-glass"] .bench-bar>i{background:var(--signal)}
+:root[data-theme^="liquid-glass"] .bench-panel{background:color-mix(in srgb,var(--paper) 30%,transparent);border-color:color-mix(in srgb,var(--ink) 14%,transparent);border-radius:14px}
+:root[data-theme^="liquid-glass"] .bench-detail td{background:color-mix(in srgb,var(--ink) 4%,transparent)}
+:root[data-theme^="liquid-glass"] .empty{color:var(--ink-soft)}
+@media (prefers-reduced-transparency:reduce){
+  :root[data-theme="liquid-glass"] body{background:var(--paper)}
+  :root[data-theme^="liquid-glass"] .block,
+  :root[data-theme^="liquid-glass"] .ledger,
+  :root[data-theme^="liquid-glass"] .key-banner,
+  :root[data-theme^="liquid-glass"] dialog.ui-dialog,
+  :root[data-theme^="liquid-glass"] .toast{background:var(--paper-raised);-webkit-backdrop-filter:none;backdrop-filter:none}
+  :root[data-theme^="liquid-glass"] .mast-glass{background:var(--paper-raised)!important;border-color:var(--rule)!important;-webkit-backdrop-filter:none;backdrop-filter:none}
+}
+
+/* ---------- Theme picker + custom theme editor ---------- */
+dialog.ui-dialog.theme-dialog{width:min(680px,calc(100vw - 32px));max-width:680px;max-height:min(86vh,760px);overflow:auto}
+dialog.ui-dialog.theme-editor-dialog{width:min(540px,calc(100vw - 32px));max-width:540px;overflow:auto}
+.theme-section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:16px 0 8px}
+.theme-section-head h3,.theme-setting h3{margin:0;font-size:13.5px;font-weight:600;color:var(--ink)}
+.theme-setting{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:14px 0 10px}
+.theme-modes{display:inline-flex;gap:3px;background:var(--paper-sunk);border:1px solid var(--rule);border-radius:999px;padding:3px}
+.theme-modes button{appearance:none;border:0;background:transparent;color:var(--ink-soft);font:inherit;font-size:12.5px;font-weight:500;padding:6px 12px;border-radius:999px;cursor:pointer;transition:background-color .12s,color .12s}
+.theme-modes button:hover{color:var(--ink)}
+.theme-modes button[aria-pressed="true"]{background:var(--paper-raised);color:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.16)}
+:root[data-theme="material"] .theme-modes{background:var(--paper-sunk);border-color:transparent}
+:root[data-theme="liquid-glass"] .theme-modes{background:color-mix(in srgb,var(--ink) 8%,transparent);border-color:color-mix(in srgb,var(--ink) 14%,transparent)}
+:root[data-theme="liquid-glass"] .theme-modes button[aria-pressed="true"]{background:color-mix(in srgb,var(--ink) 14%,transparent);box-shadow:inset 0 1px 0 var(--glass-highlight)}
+.theme-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(148px,1fr));gap:10px}
+.theme-grid .empty{padding:8px 0;grid-column:1 / -1}
+.theme-card{position:relative;min-width:0}
+.theme-pick{appearance:none;font:inherit;color:var(--ink);background:var(--paper);border:1px solid var(--rule);border-radius:12px;padding:7px;cursor:pointer;display:flex;flex-direction:column;gap:7px;width:100%;text-align:left;transition:border-color .12s,box-shadow .12s,transform .07s}
+.theme-pick:hover{border-color:var(--ink-faint)}
+.theme-pick:active{transform:scale(.99)}
+.theme-pick[aria-pressed="true"]{border-color:var(--signal);box-shadow:0 0 0 1px var(--signal)}
+.theme-preview{display:block;height:46px;border-radius:8px;border:1px solid rgba(128,128,128,.25)}
+.theme-card-name{display:block;font-weight:600;font-size:13px;line-height:1.25;overflow-wrap:break-word}
+.theme-card-sub{display:block;font-size:11.5px;color:var(--ink-soft);margin-top:1px}
+.theme-edit{position:absolute;top:6px;right:6px;z-index:1;padding:2px 7px;font-size:11px;background:var(--paper-raised);opacity:.94}
+.theme-form .dialog-body{white-space:normal}
+.theme-colors{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-top:10px}
+.theme-colors input[type="color"]{padding:2px;height:38px;width:100%;cursor:pointer}
+.dialog-spacer{flex:1}
+@media (max-width:640px){.theme-colors{grid-template-columns:repeat(2,minmax(0,1fr))}}
+/* Motion: short and subtle only. Re-triggered on user action / real data
+   changes, never on the 15s background refresh. */
+@keyframes view-in{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+@keyframes toast-in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes dialog-in{from{opacity:0;transform:translateY(4px) scale(.985)}to{opacity:1;transform:none}}
+@keyframes banner-in{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
+.view-enter{animation:view-in .2s cubic-bezier(.2,.7,.2,1) both}
+.toast{animation:toast-in .2s ease-out}
+.key-banner{animation:banner-in .22s ease-out}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+<script>
+(function () {
+try {
+  var mode = localStorage.getItem("mr-mode");
+  var theme = localStorage.getItem("mr-theme");
+  var validMode = mode === "auto" || mode === "light" || mode === "dark";
+  if (!validMode) {
+    var legacy = { auto: ["auto","classic"], light: ["light","classic"], dark: ["dark","classic"], gruvbox: ["dark","gruvbox"], "liquid-glass": ["dark","liquid-glass"], "liquid-glass-light": ["light","liquid-glass"], material: ["light","material"], "material-dark": ["dark","material"] };
+    if (legacy[theme]) { mode = legacy[theme][0]; theme = legacy[theme][1]; }
+    else if (typeof theme === "string" && theme.indexOf("custom:") === 0) { mode = "auto"; }
+    else { mode = "auto"; theme = "classic"; }
+    try { localStorage.setItem("mr-mode", mode); localStorage.setItem("mr-theme", theme); } catch (e2) {}
+  }
+  if (theme !== "classic" && theme !== "gruvbox" && theme !== "liquid-glass" && theme !== "material" && !(typeof theme === "string" && theme.indexOf("custom:") === 0)) theme = "classic";
+  var dataTheme = theme;
+  if (typeof theme === "string" && theme.indexOf("custom:") === 0) {
+    var list = JSON.parse(localStorage.getItem("mr-custom-themes") || "[]");
+    var hit = Array.isArray(list) && list.find(function (x) { return x && "custom:" + x.id === theme; });
+    var baseMap = { classic: "classic", light: "classic", dark: "classic", gruvbox: "gruvbox", material: "material", "material-dark": "material", "liquid-glass": "liquid-glass", "liquid-glass-light": "liquid-glass" };
+    if (hit) dataTheme = baseMap[hit.base] || "classic";
+    else { theme = "classic"; dataTheme = "classic"; }
+  }
+  var eff = mode === "auto" ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : mode;
+  document.documentElement.dataset.theme = dataTheme;
+  document.documentElement.dataset.mode = eff;
+} catch (e) {
+  document.documentElement.dataset.theme = "classic";
+  document.documentElement.dataset.mode = "light";
+}
+})();
+</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="masthead" id="masthead">
+  <div class="mast-glass" id="mastGlass">
+  <div class="mast-inner">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">MR</span>
+      <span class="wordmark">Model Router<small>One key for every provider</small></span>
+    </div>
+    <div class="session">
+      <button type="button" class="btn ghost small icon-btn" id="themeBtn" title="Theme: Auto (open theme picker)" aria-label="Color theme: Auto. Open theme picker."><svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></button>
+      <form method="post" action="/logout" class="logout-form"><button class="btn ghost small session-card" type="submit" aria-label="Sign out" title="Sign out"><span class="who" id="meBadge">…</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h7"/><path d="M10 12h11"/><path d="M17 8l4 4-4 4"/></svg></button></form>
+    </div>
+  </div>
+  <nav class="tabs" id="nav" aria-label="Sections">
+    <button type="button" class="tab" data-view="dashboard" aria-current="page">Dashboard</button>
+    <button type="button" class="tab" data-view="providers">Provider keys</button>
+    <button type="button" class="tab" data-view="router-keys">Router keys</button>
+    <button type="button" class="tab" data-view="accounts" id="navAccounts">Accounts</button>
+    <button type="button" class="tab" data-view="models">Models</button>
+    <button type="button" class="tab" data-view="requests">Requests</button>
+    <button type="button" class="tab" data-view="playground">Playground</button>
+  </nav>
+  </div>
+</header>
+
+<main id="main">
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <!-- Dashboard -->
+  <section id="view-dashboard" aria-labelledby="hDashboard">
+    <div class="view-head">
+      <div>
+        <h1 id="hDashboard">Dashboard</h1>
+        <p class="lede">Usage across every provider key on this instance. Requests are counted as they complete.</p>
+      </div>
+      <button type="button" class="btn small danger write-only" id="resetStatsBtn" title="Clear request history and reset token/request counters">Reset stats</button>
+    </div>
+    <div class="ledger">
+      <div class="stat"><span class="k">Tokens used</span><span class="v" id="stTokens">0</span><span class="s" id="stTokensToday">&nbsp;</span></div>
+      <div class="stat"><span class="k">Requests</span><span class="v" id="stReq">0</span><span class="s" id="stReqToday">&nbsp;</span></div>
+      <div class="stat"><span class="k">Success rate</span><span class="v" id="stSuccess">–</span><span class="s" id="stSuccessSub">&nbsp;</span></div>
+      <div class="stat"><span class="k">Provider keys available</span><span class="v" id="stKeys">0/0</span><span class="s" id="stKeysSub">&nbsp;</span></div>
+      <div class="stat"><span class="k">Models exposed</span><span class="v" id="stModels">0</span><span class="s">plus model-router, model-router-free, model-router-uncensored</span></div>
+    </div>
+    <div class="block">
+      <div class="block-head"><h2>Tokens per day</h2><p class="note">Last 14 days</p></div>
+      <div class="chart-wrap"><canvas id="chartDays" role="img" aria-label="Bar chart of tokens per day over the last 14 days"></canvas></div>
+    </div>
+    <div class="cols-2">
+      <div class="block"><div class="block-head"><h2>Most used models</h2></div><div id="topModels"><p class="empty">No usage yet.</p></div></div>
+      <div class="block"><div class="block-head"><h2>Tokens by provider</h2></div><div id="byProvider"><p class="empty">No usage yet.</p></div></div>
+    </div>
+    <div class="block">
+      <div class="block-head">
+        <h2>Recent requests</h2>
+        <div class="head-actions">
+          <span class="note">Last 10 · Prompts and responses are never stored</span>
+          <button type="button" class="btn small ghost" id="viewAllRequests">View all requests</button>
+        </div>
+      </div>
+      <div id="recentWrap"><p class="empty">Nothing yet.</p></div>
+    </div>
+  </section>
+
+  <!-- Provider keys -->
+  <section id="view-providers" aria-labelledby="hProviders" hidden>
+    <div class="view-head">
+      <div>
+        <h1 id="hProviders">Provider keys</h1>
+        <p class="lede">Upstream API keys are encrypted at rest, probed against the provider's model list after saving, and re-probed periodically. The API key is optional — leave it empty for keyless providers (e.g. OVHcloud AI Endpoints free models, LLM7.io, Kilo Code's free pool).</p>
+      </div>
+    </div>
+    <div class="block write-only">
+      <div class="block-head"><h2>Add a provider key</h2></div>
+      <div class="block-body">
+        <form class="form-grid" id="upForm">
+          <div class="field">
+            <span class="field-label" id="upProviderLabel">Provider</span>
+            <div class="hselect" id="upProvider"></div>
+          </div>
+          <label class="field">Label
+            <input id="upLabel" type="text" placeholder="main key">
+          </label>
+          <label class="field">API key (optional)
+            <input id="upKey" type="password" placeholder="leave empty if none needed" autocomplete="new-password">
+          </label>
+          <label class="field">Base URL override
+            <input id="upBase" type="text" class="mono" placeholder="">
+          </label>
+          <label class="field">Token limit, 0 unlimited
+            <input id="upTokenLimit" type="number" min="0" value="0">
+          </label>
+          <label class="field">Request limit, 0 unlimited
+            <input id="upReqLimit" type="number" min="0" value="0">
+          </label>
+          <div class="form-actions"><button class="btn primary" type="submit">Add and probe</button></div>
+        </form>
+      </div>
+    </div>
+    <div class="cols-2">
+      <div class="block write-only">
+        <div class="block-head"><h2>Add a custom provider</h2></div>
+        <div class="block-body">
+          <p class="hint">Any OpenAI-compatible endpoint. Tick Serves System One if it also implements POST /systemone.</p>
+          <form class="form-grid" id="cpForm">
+            <label class="field">Label
+              <input id="cpLabel" type="text" required>
+            </label>
+            <label class="field">Base URL
+              <input id="cpBase" type="text" class="mono" placeholder="https://gateway.example/v1" required>
+            </label>
+            <label class="field check"><input type="checkbox" id="cpSystemOne"> Serves System One</label>
+            <div class="form-actions"><button class="btn primary" type="submit">Add provider</button></div>
+          </form>
+        </div>
+      </div>
+      <div class="block">
+        <div class="block-head"><h2>Custom providers</h2></div>
+        <div id="cpList"><p class="empty">No custom providers yet.</p></div>
+      </div>
+    </div>
+    <div class="block">
+      <div class="block-head">
+        <h2>Your provider keys</h2>
+        <div class="actions">
+          <button type="button" id="verifyAllBtn" class="btn ghost small write-only">Verify all models</button>
+          <button type="button" id="probeAllBtn" class="btn ghost small write-only">Probe all now</button>
+        </div>
+      </div>
+      <p class="block-note">Verify models sends one minimal request per model (max_tokens 1) to learn which models this key can actually use. Confirmed-unavailable models stop counting as available and are skipped by routing; successful chats update access checks too.</p>
+      <div id="upList"><p class="empty">Loading…</p></div>
+    </div>
+  </section>
+
+  <!-- Router keys -->
+  <section id="view-router-keys" aria-labelledby="hRouterKeys" hidden>
+    <div class="view-head">
+      <div>
+        <h1 id="hRouterKeys">Router keys</h1>
+        <p class="lede">One key for every client. While no router key exists the API is open in local mode.</p>
+      </div>
+    </div>
+    <div class="key-banner" id="createdNotice" hidden role="status" aria-live="polite">
+      <span class="kb-label">Router key created. Copy it now; it is shown only once.</span>
+      <code id="createdKey"></code>
+      <button type="button" class="btn small primary" id="copyKeyBtn">Copy</button>
+      <button type="button" class="btn small ghost" id="dismissCreated">Dismiss</button>
+    </div>
+    <div class="block write-only">
+      <div class="block-head"><h2>Create a router key</h2></div>
+      <div class="block-body">
+        <form class="form-grid" id="rkForm">
+          <label class="field">Label
+            <input id="rkLabel" type="text" required>
+          </label>
+          <label class="field">Token limit, 0 unlimited
+            <input id="rkTokenLimit" type="number" min="0" value="0">
+          </label>
+          <label class="field">Request limit, 0 unlimited
+            <input id="rkReqLimit" type="number" min="0" value="0">
+          </label>
+          <label class="field">Expires
+            <input id="rkExpires" type="date">
+          </label>
+          <div class="form-actions"><button class="btn primary" type="submit">Create key</button></div>
+        </form>
+      </div>
+    </div>
+    <div class="block">
+      <div class="block-head"><h2>Endpoints</h2><p class="note">The same router key works with every API shape</p></div>
+      <div class="block-body">
+        <div class="endpoint-row"><span class="endpoint-k">OpenAI base URL</span><code id="baseUrl">…</code><button type="button" class="btn small ghost" data-copy-from="baseUrl">Copy</button></div>
+        <div class="endpoint-row"><span class="endpoint-k">Anthropic origin</span><code id="anthropicBase">…</code><button type="button" class="btn small ghost" data-copy-from="anthropicBase">Copy</button></div>
+        <div class="endpoint-row"><span class="endpoint-k">MCP server</span><code id="mcpUrl">…</code><button type="button" class="btn small ghost" data-copy-from="mcpUrl">Copy</button></div>
+      </div>
+    </div>
+    <div class="block">
+      <div class="block-head"><h2>Active keys</h2></div>
+      <div id="rkList"><p class="empty">Loading…</p></div>
+    </div>
+  </section>
+
+  <!-- Accounts -->
+  <section id="view-accounts" aria-labelledby="hAccounts" hidden>
+    <div class="view-head">
+      <div>
+        <h1 id="hAccounts">Accounts</h1>
+        <p class="lede">Stored accounts sign in to this console with their own password. Roles: admin manages everything including accounts, operator manages keys and can use the Playground.</p>
+      </div>
+    </div>
+    <div class="block write-only">
+      <div class="block-head"><h2>Create account</h2></div>
+      <div class="block-body">
+        <p class="hint">The bootstrap admin from ADMIN_PASSWORD always has full access. Accounts gate the console only; the API uses router keys.</p>
+        <form class="form-grid" id="acctForm">
+          <label class="field">Username
+            <input id="acctUser" type="text" required autocomplete="off">
+          </label>
+          <label class="field">Password, at least 8 characters
+            <input id="acctPass" type="password" required minlength="8" autocomplete="new-password">
+          </label>
+          <div class="field">
+            <span class="field-label" id="acctRoleLabel">Role</span>
+            <div class="hselect" id="acctRole"></div>
+          </div>
+          <div class="form-actions"><button class="btn primary" type="submit">Create account</button></div>
+        </form>
+      </div>
+    </div>
+    <div class="block">
+      <div class="block-head"><h2>Account list</h2></div>
+      <div id="acctList"><p class="empty">Loading…</p></div>
+    </div>
+  </section>
+
+  <!-- Models -->
+  <section id="view-models" aria-labelledby="hModels" hidden>
+    <div class="view-head">
+      <div>
+        <h1 id="hModels">Models</h1>
+        <p class="lede">Models discovered from provider model lists. Counts show available keys against keys offering the model. Speed benchmarks use the same tiny streaming prompt once per provider for every model, using any available key (low token use), measuring TTFT and Tok/s; expand a row to compare providers.</p>
+      </div>
+      <div class="view-actions">
+        <button type="button" class="btn danger" id="benchAllBtn">Benchmark all models</button>
+        <p class="bench-warn"><strong>Warning:</strong> benchmarks every non-hidden model on every provider offering it, using one available key per provider and one short streaming request per provider (same prompt, max 48 output tokens). Spends provider quota/tokens and may trigger rate limits.</p>
+      </div>
+    </div>
+    <div class="block">
+      <div class="block-head">
+        <h2>Available models</h2>
+        <div class="head-actions">
+          <span class="note" id="benchStatus" role="status"></span>
+          <label class="field filter-row">Filter models
+            <input id="modelFilter" type="search" placeholder="name, provider or key label">
+          </label>
+        </div>
+      </div>
+      <div id="modelList"><p class="empty">No verified models yet. Add a provider key and run verification.</p></div>
+    </div>
+  </section>
+
+  <!-- Requests -->
+  <section id="view-requests" aria-labelledby="hRequests" hidden>
+    <div class="view-head">
+      <div>
+        <h1 id="hRequests">Requests</h1>
+        <p class="lede">Full stored request history (up to 10 MB; oldest entries are dropped when the cap is reached). Prompts and responses are never stored.</p>
+      </div>
+      <button type="button" class="btn small ghost" id="refreshRequests">Refresh</button>
+    </div>
+    <div class="block">
+      <div class="block-body">
+        <div class="form-grid" id="reqFilters">
+          <label class="field">Filter
+            <input id="reqSearch" type="search" placeholder="model, actual model, provider, status">
+          </label>
+          <div class="field">
+            <span class="field-label" id="reqStatusLabel">Status</span>
+            <div class="hselect" id="reqStatus"></div>
+          </div>
+          <div class="field">
+            <span class="field-label" id="reqProviderLabel">Provider</span>
+            <div class="hselect" id="reqProvider"></div>
+          </div>
+          <div class="field">
+            <span class="field-label" id="reqSortLabel">Sort</span>
+            <div class="hselect" id="reqSort"></div>
+          </div>
+        </div>
+      </div>
+      <div id="reqList"><p class="empty">Loading…</p></div>
+    </div>
+  </section>
+
+  <!-- Playground -->
+  <section id="view-playground" aria-labelledby="hPlayground" hidden>
+    <div class="view-head">
+      <div>
+        <h1 id="hPlayground">Playground</h1>
+        <p class="lede">Send a chat completion through the router without a separate client. model-router picks the best available model; model-router-free picks only free models; model-router-uncensored picks only models with uncensored or heretic in the name.</p>
+      </div>
+    </div>
+    <div class="play-grid">
+      <div class="block">
+        <div class="block-head"><h2>Request</h2></div>
+        <div class="block-body">
+          <form class="form-grid" id="playForm">
+            <div class="field">
+              <span class="field-label" id="playModelLabel">Model</span>
+              <div class="hselect" id="playModel"></div>
+            </div>
+            <div class="field">
+              <span class="field-label" id="playThinkingLabel">Thinking</span>
+              <div class="hselect" id="playThinking"></div>
+            </div>
+          </form>
+          <p class="hint mt-12">Sent as your signed-in console user — no router key needed. Thinking mode is best-effort: it is sent to reasoning-capable models and ignored where unsupported.</p>
+          <label class="field mt-14">Prompt
+            <textarea id="playPrompt">Say hello in one sentence.</textarea>
+          </label>
+          <div class="form-actions mt-12">
+            <button class="btn primary" type="button" id="playSend">Send</button>
+            <span class="note" id="playMeta" role="status"></span>
+          </div>
+        </div>
+      </div>
+      <div class="block">
+        <div class="block-head"><h2>Response</h2></div>
+        <pre id="playOut">Response will appear here.</pre>
+      </div>
+    </div>
+  </section>
+</main>
+
+<dialog id="uiDialog" class="ui-dialog" aria-modal="true" aria-labelledby="uiDialogTitle">
+  <div class="ui-dialog-body">
+    <div class="dialog-head">
+      <h2 id="uiDialogTitle">Confirm</h2>
+      <button type="button" class="dialog-x" id="uiDialogClose" aria-label="Close">×</button>
+    </div>
+    <div class="dialog-body">
+      <p id="uiDialogMsg"></p>
+      <label class="field" id="uiDialogField" hidden>Value
+        <input id="uiDialogInput" type="text" autocomplete="off">
+      </label>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" class="btn small ghost" id="uiDialogCancel">Cancel</button>
+      <button type="button" class="btn small primary" id="uiDialogOk">Confirm</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="themeDialog" class="ui-dialog theme-dialog" aria-modal="true" aria-labelledby="themeDialogTitle">
+  <div class="ui-dialog-body">
+    <div class="dialog-head">
+      <h2 id="themeDialogTitle">Appearance</h2>
+      <button type="button" class="dialog-x" id="themeDialogClose" aria-label="Close">×</button>
+    </div>
+    <div class="dialog-body">
+      <div class="theme-setting">
+        <h3>Appearance</h3>
+        <div class="theme-modes" id="modeControl" role="group" aria-label="Light or dark appearance">
+          <button type="button" data-mode-pick="auto" aria-pressed="false">Auto</button>
+          <button type="button" data-mode-pick="light" aria-pressed="false">Light</button>
+          <button type="button" data-mode-pick="dark" aria-pressed="false">Dark</button>
+        </div>
+      </div>
+      <div class="theme-section-head"><h3>Theme</h3></div>
+      <div class="theme-grid" id="themeGrid" role="group" aria-label="Themes"></div>
+      <div class="theme-section-head">
+        <h3>Custom themes</h3>
+        <button type="button" class="btn small ghost" id="newThemeBtn">New custom theme</button>
+      </div>
+      <div class="theme-grid" id="customThemeGrid" role="group" aria-label="Custom themes"></div>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" class="btn small ghost" id="themeDialogDone">Done</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="themeEditor" class="ui-dialog theme-editor-dialog" aria-modal="true" aria-labelledby="themeEditorTitle">
+  <form id="themeEditorForm" class="ui-dialog-body theme-form">
+    <div class="dialog-head">
+      <h2 id="themeEditorTitle">New custom theme</h2>
+      <button type="button" class="dialog-x" id="themeEditorClose" aria-label="Close">×</button>
+    </div>
+    <div class="dialog-body">
+      <label class="field">Theme name
+        <input id="teName" type="text" maxlength="40" required autocomplete="off">
+      </label>
+      <div class="field mt-12">
+        <span class="field-label" id="teBaseLabel">Base style</span>
+        <div class="hselect" id="teBase"></div>
+      </div>
+      <div class="theme-setting mt-12">
+        <h3>Colors for</h3>
+        <div class="theme-modes" id="teModeControl" role="group" aria-label="Edit light or dark colors">
+          <button type="button" data-te-mode="light" aria-pressed="false">Light</button>
+          <button type="button" data-te-mode="dark" aria-pressed="false">Dark</button>
+        </div>
+      </div>
+      <div class="theme-colors">
+        <label class="field">Background<input type="color" data-te-token="paper" aria-label="Background color"></label>
+        <label class="field">Surface<input type="color" data-te-token="raised" aria-label="Surface color"></label>
+        <label class="field">Text<input type="color" data-te-token="ink" aria-label="Text color"></label>
+        <label class="field">Accent<input type="color" data-te-token="signal" aria-label="Accent color"></label>
+        <label class="field">Border<input type="color" data-te-token="rule" aria-label="Border color"></label>
+        <label class="field">Secondary<input type="color" data-te-token="accent" aria-label="Secondary color"></label>
+      </div>
+      <p class="note mt-12">Choosing a base fills both light and dark palettes; adjust them to make the theme yours.</p>
+    </div>
+    <div class="dialog-actions">
+      <button type="button" class="btn small danger" id="teDelete" hidden>Delete</button>
+      <span class="dialog-spacer"></span>
+      <button type="button" class="btn small ghost" id="teCancel">Cancel</button>
+      <button type="submit" class="btn small primary" id="teSave">Save theme</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmt = (n) => Number(n || 0).toLocaleString();
+const fmtTok = (n) => {
+  const v = Number(n || 0), a = Math.abs(v);
+  if (a < 1000) return String(Math.round(v));
+  const units = ["K", "M", "B", "T"];
+  let i = -1, x = a;
+  while (x >= 1000 && i < units.length - 1) { x /= 1000; i++; }
+  const s = (Math.floor(x * 10) / 10).toFixed(1).replace(/\.0$/, "");
+  return (v < 0 ? "-" : "") + s + units[i];
+};
+const when = (ts) => ts ? new Date(ts * 1000).toLocaleString() : "–";
+const titles = { "dashboard": "Dashboard", "providers": "Provider keys", "router-keys": "Router keys", "accounts": "Accounts", "models": "Models", "requests": "Requests", "playground": "Playground" };
+// Views manage their own scroll position: never let the browser restore a
+// stale offset on reload and leave a shorter view looking scrolled to the end.
+if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+let providers = [];
+let providersSig = "";
+let statsSig = "";
+let upstreamSig = "";
+let routersSig = "";
+let modelsSig = "";
+let modelsBusy = false;
+let meSig = "";
+let accountsSig = "";
+let lastStats = null;
+let activeView = null;
+let chartSig = null;
+let chartAnim = 0;
+let benchJob = { running: false };
+let benchPoll = 0;
+let benchWatch = false;
+let requestEvents = [];
+let lastModels = [];
+const expandedModels = new Set();
+let modelSort = { key: "model", dir: 1 };
+// dir is the CSS/sort sense: +1 ascending (▲ A→Z / least→most / lowest→highest),
+// -1 descending (▼ most→least / highest→lowest / fastest→slowest).
+const MODEL_SORT_FIRST = { model: 1, available: -1, checks: -1, providers: -1, bench: -1 };
+const fmtTps = (v) => (Number(v || 0)).toFixed(1);
+const fmtPct = (v) => (Math.round(Number(v || 0) * 10) / 10).toFixed(1).replace(/\.0$/, "");
+const reduceMotion = () => !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+const MODE_IDS = ["auto", "light", "dark"];
+const BUILTIN_THEMES = [
+  { id: "classic", name: "Classic", sub: "Warm paper & charcoal" },
+  { id: "gruvbox", name: "Gruvbox", sub: "Retro terminal" },
+  { id: "liquid-glass", name: "Liquid Glass", sub: "Apple-inspired clear glass" },
+  { id: "material", name: "Material 3", sub: "Google Material" },
+];
+const THEME_ICONS = {
+  classic: `<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>`,
+  gruvbox: `<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 10l3 2-3 2M12 14h5"/></svg>`,
+  "liquid-glass": `<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3c3.2 4 6 7.2 6 10.4A6 6 0 0 1 6 13.4C6 10.2 8.8 7 12 3z"/><path d="M9.5 14.2a2.6 2.6 0 0 0 2.5 2.3"/></svg>`,
+  material: `<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 12l9 5 9-5"/><path d="M3 16l9 5 9-5"/></svg>`,
+  custom: `<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18h1.5a1.5 1.5 0 0 0 0-3H12a2 2 0 0 1 0-4h3.5A4.5 4.5 0 0 0 20 9.5C20 5.8 16.4 3 12 3z"/><circle cx="7.5" cy="10.5" r="1"/><circle cx="11" cy="7.5" r="1"/><circle cx="15.5" cy="9" r="1"/></svg>`,
+};
+const CUSTOM_STYLES = ["classic", "gruvbox", "liquid-glass", "material"];
+const LEGACY_BASE = { light: "classic", dark: "classic", gruvbox: "gruvbox", material: "material", "material-dark": "material", "liquid-glass": "liquid-glass", "liquid-glass-light": "liquid-glass" };
+const CUSTOM_STORAGE_KEY = "mr-custom-themes";
+const CUSTOM_TOKEN_KEYS = ["paper", "raised", "ink", "signal", "rule", "accent"];
+const CUSTOM_DERIVED = [
+  "--paper", "--paper-raised", "--paper-sunk", "--ink", "--ink-soft", "--ink-faint",
+  "--rule", "--rule-strong", "--signal", "--signal-hover", "--signal-ink", "--accent",
+];
+const BASE_PALETTES = {
+  classic: {
+    light: { paper: "#f2eee4", raised: "#faf7ef", ink: "#1b1a17", signal: "#c8421a", rule: "#d3ccbd", accent: "#b33a16" },
+    dark: { paper: "#131311", raised: "#1b1a18", ink: "#ece6d8", signal: "#f0693a", rule: "#33312c", accent: "#f58b62" },
+  },
+  gruvbox: {
+    light: { paper: "#fbf1c7", raised: "#f9f5d7", ink: "#3c3836", signal: "#d65d0e", rule: "#d5c4a1", accent: "#b57614" },
+    dark: { paper: "#282828", raised: "#3c3836", ink: "#ebdbb2", signal: "#fe8019", rule: "#504945", accent: "#fabd2f" },
+  },
+  material: {
+    light: { paper: "#fef7ff", raised: "#f7f2fa", ink: "#1d1b20", signal: "#6750a4", rule: "#cac4d0", accent: "#625b71" },
+    dark: { paper: "#141218", raised: "#211f26", ink: "#e6e0e9", signal: "#d0bcff", rule: "#49454f", accent: "#ccc2dc" },
+  },
+  "liquid-glass": {
+    light: { paper: "#f5f5f7", raised: "#ffffff", ink: "#1d1d1f", signal: "#007aff", rule: "#c9c9d1", accent: "#5856d6" },
+    dark: { paper: "#080b14", raised: "#1a1f32", ink: "#f5f5f7", signal: "#0a84ff", rule: "#2c3350", accent: "#64d2ff" },
+  },
+};
+function normalizeHex(v) {
+  if (typeof v !== "string") return "";
+  const s = v.trim().toLowerCase();
+  if (/^#[0-9a-f]{6}$/.test(s)) return s;
+  if (/^#[0-9a-f]{3}$/.test(s)) return "#" + s[1] + s[1] + s[2] + s[2] + s[3] + s[3];
+  return "";
+}
+function parseHex(hex) {
+  const s = normalizeHex(hex);
+  if (!s) return null;
+  return [parseInt(s.slice(1, 3), 16), parseInt(s.slice(3, 5), 16), parseInt(s.slice(5, 7), 16)];
+}
+function toHex(r, g, b) {
+  const c = (n) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+  return "#" + c(r) + c(g) + c(b);
+}
+function mixHex(a, b, t) {
+  const pa = parseHex(a), pb = parseHex(b);
+  if (!pa || !pb) return a;
+  return toHex(pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t, pa[2] + (pb[2] - pa[2]) * t);
+}
+function hexLuminance(hex) {
+  const p = parseHex(hex);
+  if (!p) return 0;
+  return (0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]) / 255;
+}
+function parseTokenSet(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  const out = {};
+  for (const k of CUSTOM_TOKEN_KEYS) {
+    const h = normalizeHex(obj[k]);
+    if (!h) return null;
+    out[k] = h;
+  }
+  return out;
+}
+function loadCustomThemes() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(CUSTOM_STORAGE_KEY) || "[]");
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const id = String(item.id || "");
+      const name = String(item.name || "").trim();
+      let base = String(item.base || "");
+      if (LEGACY_BASE[base]) base = LEGACY_BASE[base];
+      if (!/^[a-z0-9_-]{1,40}$/i.test(id) || !name || name.length > 40 || !CUSTOM_STYLES.includes(base)) continue;
+      let light = null, dark = null;
+      if (item.tokens && item.tokens.light && item.tokens.dark) {
+        light = parseTokenSet(item.tokens.light);
+        dark = parseTokenSet(item.tokens.dark);
+      } else if (item.tokens) {
+        light = parseTokenSet(item.tokens);
+        dark = parseTokenSet(item.tokens);
+      }
+      if (!light || !dark) continue;
+      out.push({ id, name, base, tokens: { light, dark } });
+    }
+    return out;
+  } catch (e) { return []; }
+}
+let customThemes = loadCustomThemes();
+function saveCustomThemes() {
+  try { localStorage.setItem(CUSTOM_STORAGE_KEY, JSON.stringify(customThemes)); return true; }
+  catch (e) { toast("Could not save custom themes in this browser.", "error"); return false; }
+}
+function resolveTheme(value) {
+  if (typeof value === "string" && value.indexOf("custom:") === 0) {
+    const id = value.slice(7);
+    const c = customThemes.find((x) => x.id === id);
+    if (c) return { id: value, name: c.name, base: c.base, custom: true, tokens: c.tokens };
+  }
+  const b = BUILTIN_THEMES.find((x) => x.id === value);
+  if (b) return { id: b.id, name: b.name, base: b.id, custom: false };
+  return { id: "classic", name: "Classic", base: "classic", custom: false };
+}
+function effectiveMode() {
+  if (mode !== "auto") return mode;
+  return (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light";
+}
+function readStoredSettings() {
+  let m = "", t = "";
+  try { m = localStorage.getItem("mr-mode") || ""; t = localStorage.getItem("mr-theme") || ""; } catch (e) {}
+  if (!MODE_IDS.includes(m)) m = "auto";
+  if (!CUSTOM_STYLES.includes(t) && !(t.indexOf("custom:") === 0 && customThemes.some((c) => c.id === t.slice(7)))) t = "classic";
+  return { mode: m, theme: t };
+}
+let mode = "auto", theme = "classic";
+{
+  const saved = readStoredSettings();
+  mode = saved.mode;
+  theme = saved.theme;
+}
+function clearCustomThemeVars(root) {
+  for (const prop of CUSTOM_DERIVED) root.style.removeProperty(prop);
+}
+function applyCustomThemeVars(root, tokens) {
+  const dark = hexLuminance(tokens.paper) < 0.45;
+  const vars = {
+    "--paper": tokens.paper,
+    "--paper-raised": tokens.raised,
+    "--paper-sunk": mixHex(tokens.raised, tokens.ink, dark ? 0.10 : 0.08),
+    "--ink": tokens.ink,
+    "--ink-soft": mixHex(tokens.ink, tokens.paper, 0.30),
+    "--ink-faint": mixHex(tokens.ink, tokens.paper, 0.48),
+    "--rule": tokens.rule,
+    "--rule-strong": mixHex(tokens.ink, tokens.paper, 0.22),
+    "--signal": tokens.signal,
+    "--signal-hover": mixHex(tokens.signal, dark ? "#ffffff" : "#000000", 0.14),
+    "--signal-ink": hexLuminance(tokens.signal) > 0.55 ? "#17130f" : "#ffffff",
+    "--accent": tokens.accent,
+  };
+  for (const [prop, val] of Object.entries(vars)) root.style.setProperty(prop, val);
+}
+function applyAppearance(persist) {
+  const def = resolveTheme(theme);
+  const root = document.documentElement;
+  const eff = effectiveMode();
+  clearCustomThemeVars(root);
+  root.dataset.theme = def.base;
+  root.dataset.mode = eff;
+  if (def.custom) applyCustomThemeVars(root, def.tokens[eff]);
+  const btn = $("themeBtn");
+  if (btn) {
+    const iconKey = def.custom ? "custom" : def.id;
+    btn.innerHTML = THEME_ICONS[iconKey] || THEME_ICONS.classic;
+    const label = def.name + " · " + eff;
+    btn.title = "Theme: " + label + " (open appearance)";
+    btn.setAttribute("aria-label", "Theme: " + label + ". Open appearance.");
+  }
+  if (persist) {
+    try { localStorage.setItem("mr-mode", mode); localStorage.setItem("mr-theme", def.id); } catch (e) {}
+  }
+  if (lastStats) drawDays(lastStats.by_day || [], true); // repaint chart colors immediately
+}
+function applyTheme(next, persist) {
+  theme = resolveTheme(next).id;
+  applyAppearance(persist);
+}
+function applyMode(next, persist) {
+  mode = MODE_IDS.includes(next) ? next : "auto";
+  applyAppearance(persist);
+}
+function themeSwatchStyle(def) {
+  const eff = effectiveMode();
+  const p = def.custom ? def.tokens[eff] : (BASE_PALETTES[def.id] || BASE_PALETTES.classic)[eff];
+  if (def.base === "liquid-glass") {
+    return `background:radial-gradient(circle at 24% 18%,${p.signal},transparent 58%),radial-gradient(circle at 80% 30%,${p.accent},transparent 52%),${p.paper};border-color:${p.rule}`;
+  }
+  return `background:linear-gradient(135deg,${p.paper} 0 34%,${p.raised} 34% 56%,${p.signal} 56% 76%,${p.accent} 76% 100%);border-color:${p.rule}`;
+}
+function themeCardHTML(t) {
+  const selected = theme === t.id;
+  const label = t.custom ? "Custom · " + (BUILTIN_THEMES.find((b) => b.id === t.base)?.name || t.base) : t.sub;
+  return `<div class="theme-card">
+    <button type="button" class="theme-pick" data-theme-pick="${esc(t.id)}" aria-pressed="${selected}">
+      <span class="theme-preview" style="${themeSwatchStyle(t)}"></span>
+      <span class="theme-card-name">${esc(t.name)}</span>
+      <span class="theme-card-sub">${esc(label)}</span>
+    </button>
+    ${t.custom ? `<button type="button" class="btn small ghost theme-edit" data-theme-edit="${esc(t.id.slice(7))}" aria-label="Edit ${esc(t.name)}">Edit</button>` : ""}
+  </div>`;
+}
+function renderThemePicker() {
+  for (const btn of document.querySelectorAll("#modeControl [data-mode-pick]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.modePick === mode));
+  }
+  $("themeGrid").innerHTML = BUILTIN_THEMES.map((t) => themeCardHTML({ ...t, base: t.id, custom: false })).join("");
+  $("customThemeGrid").innerHTML = customThemes.length
+    ? customThemes.map((c) => themeCardHTML({ id: "custom:" + c.id, name: c.name, base: c.base, custom: true, tokens: c.tokens })).join("")
+    : `<p class="empty">No custom themes yet — create one from a base style with light and dark colors.</p>`;
+}
+function syncThemeCardStates() {
+  for (const btn of document.querySelectorAll("#themeGrid [data-theme-pick], #customThemeGrid [data-theme-pick]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.themePick === theme));
+  }
+}
+function openThemePicker() {
+  renderThemePicker();
+  const dlg = $("themeDialog");
+  if (typeof dlg.showModal === "function") dlg.showModal();
+  else dlg.setAttribute("open", "");
+}
+function closeDialogEl(dlg) {
+  if (!dlg) return;
+  if (dlg.open && typeof dlg.close === "function") dlg.close();
+  else dlg.removeAttribute("open");
+}
+let editingThemeId = null;
+let editorMode = "light";
+let editorTokens = { light: {}, dark: {} };
+function cloneTokenSet(t) { return { ...t }; }
+function basePaletteCopies(base) {
+  const p = BASE_PALETTES[base] || BASE_PALETTES.classic;
+  return { light: cloneTokenSet(p.light), dark: cloneTokenSet(p.dark) };
+}
+function newCustomThemeId() {
+  let id;
+  do { id = "c-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 7); }
+  while (customThemes.some((c) => c.id === id));
+  return id;
+}
+function fillEditorColors(tokens) {
+  for (const input of document.querySelectorAll("#themeEditor input[data-te-token]")) {
+    const k = input.dataset.teToken;
+    input.value = normalizeHex(tokens && tokens[k]) || "#000000";
+  }
+}
+function updateEditorModeButtons() {
+  for (const btn of document.querySelectorAll("#teModeControl [data-te-mode]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.teMode === editorMode));
+  }
+}
+function captureEditorColors() {
+  const out = {};
+  for (const input of document.querySelectorAll("#themeEditor input[data-te-token]")) {
+    out[input.dataset.teToken] = normalizeHex(input.value);
+  }
+  editorTokens[editorMode] = out;
+}
+function setEditorMode(next) {
+  if (next !== "light" && next !== "dark") return;
+  if (next === editorMode) return;
+  captureEditorColors();
+  editorMode = next;
+  fillEditorColors(editorTokens[editorMode]);
+  updateEditorModeButtons();
+}
+function openThemeEditor(id) {
+  const dlg = $("themeDialog");
+  if (dlg.open) closeDialogEl(dlg);
+  const editing = id ? customThemes.find((c) => c.id === id) : null;
+  editingThemeId = editing ? editing.id : null;
+  $("themeEditorTitle").textContent = editing ? "Edit custom theme" : "New custom theme";
+  $("teName").value = editing ? editing.name : "";
+  const currentBase = resolveTheme(theme).base;
+  const base = editing ? editing.base : (CUSTOM_STYLES.includes(currentBase) ? currentBase : "classic");
+  teBaseCtrl.value = base;
+  editorTokens = editing
+    ? { light: cloneTokenSet(editing.tokens.light), dark: cloneTokenSet(editing.tokens.dark) }
+    : basePaletteCopies(base);
+  editorMode = effectiveMode();
+  fillEditorColors(editorTokens[editorMode]);
+  updateEditorModeButtons();
+  $("teDelete").hidden = !editing;
+  $("teSave").textContent = editing ? "Save changes" : "Create theme";
+  const ed = $("themeEditor");
+  if (typeof ed.showModal === "function") ed.showModal();
+  else ed.setAttribute("open", "");
+  setTimeout(() => $("teName").focus(), 0);
+}
+
+// Animated counter: ticks from the previous value to the new one only when the
+// number actually changed, so the 15s background refresh never replays it.
+const tickVals = new WeakMap();
+function tick(el, value, format) {
+  const from = tickVals.has(el) ? tickVals.get(el) : 0;
+  tickVals.set(el, value);
+  if (from === value) return;
+  if (reduceMotion()) { el.textContent = format(value); return; }
+  const t0 = performance.now(), dur = 450;
+  cancelAnimationFrame(el._tick || 0);
+  const step = (now) => {
+    const p = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - p, 3);
+    el.textContent = format(Math.round(from + (value - from) * e));
+    if (p < 1) el._tick = requestAnimationFrame(step);
+  };
+  el._tick = requestAnimationFrame(step);
+}
+
+function toast(msg, kind) {
+  const el = $("toast");
+  if (!msg) { el.hidden = true; return; }
+  el.textContent = msg;
+  el.classList.toggle("error", kind === "error");
+  el.hidden = false;
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { el.hidden = true; }, kind === "error" ? 6000 : 3500);
+}
+
+let uiDialogResolve = null;
+let uiDialogReturnFocus = null;
+function closeUiDialog(value) {
+  const dlg = $("uiDialog");
+  if (!uiDialogResolve) { if (dlg.open) dlg.close(); return; }
+  const resolve = uiDialogResolve;
+  uiDialogResolve = null;
+  if (dlg.open) dlg.close(); else dlg.removeAttribute("open");
+  if (uiDialogReturnFocus && typeof uiDialogReturnFocus.focus === "function") {
+    try { uiDialogReturnFocus.focus(); } catch (e) {}
+  }
+  resolve(value);
+}
+function uiDialog(opts) {
+  opts = typeof opts === "string" ? { message: opts } : (opts || {});
+  const dlg = $("uiDialog");
+  if (uiDialogResolve) closeUiDialog(null);
+  $("uiDialogTitle").textContent = opts.title || "Confirm";
+  $("uiDialogMsg").textContent = opts.message || "";
+  const field = $("uiDialogField"), input = $("uiDialogInput");
+  const hasInput = !!opts.input;
+  field.hidden = !hasInput;
+  if (hasInput) {
+    field.firstChild.nodeValue = opts.inputLabel || "Value";
+    input.type = opts.inputType || "text";
+    input.value = opts.inputValue || "";
+    input.placeholder = opts.placeholder || "";
+    input.readOnly = !!opts.readonly;
+  }
+  const ok = $("uiDialogOk"), cancel = $("uiDialogCancel");
+  ok.textContent = opts.confirmText || "Confirm";
+  ok.className = "btn small " + (opts.danger ? "danger" : "primary");
+  ok.hidden = !!opts.hideOk;
+  cancel.textContent = opts.cancelText || "Cancel";
+  cancel.hidden = !!opts.hideCancel;
+  uiDialogReturnFocus = document.activeElement;
+  return new Promise((resolve) => {
+    uiDialogResolve = resolve;
+    if (typeof dlg.showModal === "function") dlg.showModal();
+    else dlg.setAttribute("open", "");
+    setTimeout(() => {
+      if (hasInput) { input.focus(); if (opts.readonly) input.select(); }
+      else if (!ok.hidden) ok.focus();
+      else cancel.focus();
+    }, 0);
+  });
+}
+
+async function api(path, opts) {
+  const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...(opts || {}) });
+  if (r.status === 401) {
+    location.assign("/login");
+    throw new Error("Session expired. Redirecting to sign in.");
+  }
+  if (!r.ok) {
+    const text = await r.text();
+    let msg = text || ("HTTP " + r.status);
+    try { const j = JSON.parse(text); if (j && j.error && j.error.message) msg = j.error.message; } catch (e) {}
+    throw new Error(msg);
+  }
+  return r.json().catch(() => ({}));
+}
+const post = (p, b) => api(p, { method: "POST", body: JSON.stringify(b || {}) });
+const del = (p) => api(p, { method: "DELETE" });
+
+function tag(s) {
+  const v = String(s);
+  const cls = v === "ok" ? "ok" : ["rate_limited", "exhausted", "limit_exceeded"].includes(v) ? "warn" : ["invalid", "disabled", "expired", "error"].includes(v) ? "bad" : "neutral";
+  return `<span class="tag ${cls}">${esc(v.replaceAll("_", " "))}</span>`;
+}
+
+function meter(used, limit) {
+  const u = Number(used || 0), l = Number(limit || 0);
+  if (!l) return `<span class="meter"><i style="width:4%"></i></span><span class="meter-text">${fmtTok(u)} / unlimited</span>`;
+  const pct = Math.min(100, Math.round(100 * u / l));
+  const cls = pct >= 100 ? "bad" : pct >= 80 ? "warn" : "";
+  return `<span class="meter ${cls}"><i style="width:${pct}%"></i></span><span class="meter-text">${fmtTok(u)} / ${fmtTok(l)}</span>`;
+}
+
+function hbars(el, rows) {
+  if (!rows || !rows.length) { el.innerHTML = `<p class="empty">No usage yet.</p>`; return; }
+  const max = Math.max(1, ...rows.map((r) => r.tokens));
+  el.innerHTML = rows.map((r) => {
+    const pct = Math.max(2, Math.round(100 * r.tokens / max));
+    const meta = `${fmtTok(r.tokens)} tok, ${fmt(r.requests)} req`;
+    return `<div class="rank-row"><span class="rank-name" title="${esc(r.name)}">${esc(r.name)}</span><span class="rank-track"><span class="rank-fill" style="width:${pct}%"></span></span><span class="rank-meta" title="${esc(meta)}">${meta}</span></div>`;
+  }).join("");
+}
+
+async function copyText(text, label) {
+  const done = (label || "Value") + " copied.";
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(text); toast(done); return; } catch (e) { /* fall through */ }
+  }
+  // Insecure origins (http://LAN-IP) have no Clipboard API: use the classic
+  // offscreen-textarea + execCommand copy, which still works from a click.
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.top = "0";
+  ta.style.left = "0";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.focus(); ta.select(); ta.setSelectionRange(0, text.length);
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+  document.body.removeChild(ta);
+  if (ok) { toast(done); return; }
+  toast("The browser blocked clipboard access. Copy the value from the dialog.", "error");
+  await uiDialog({
+    title: "Copy value",
+    message: "Clipboard access was blocked. Select and copy this value:",
+    input: true, inputLabel: "Value", inputValue: text, readonly: true,
+    confirmText: "Close", hideCancel: true,
+  });
+}
+
+let openHSelectCtrl = null;
+let hselectCounter = 0;
+function closeOpenHSelect() {
+  if (openHSelectCtrl) openHSelectCtrl.close(false);
+}
+function createHSelect(mount, opts) {
+  opts = opts || {};
+  const id = mount.id || ("hselect-" + (++hselectCounter));
+  if (!mount.id) mount.id = id;
+  mount.classList.add("hselect");
+  if (opts.compact) mount.classList.add("compact");
+  const trigger = document.createElement("button");
+  trigger.type = "button";
+  trigger.className = "hselect-trigger";
+  trigger.setAttribute("aria-haspopup", "listbox");
+  trigger.setAttribute("aria-expanded", "false");
+  trigger.setAttribute("aria-controls", id + "List");
+  const valueSpan = document.createElement("span");
+  valueSpan.className = "hselect-value";
+  const caret = document.createElement("span");
+  caret.className = "hselect-caret";
+  caret.setAttribute("aria-hidden", "true");
+  trigger.append(valueSpan, caret);
+  mount.appendChild(trigger);
+  const panel = document.createElement("div");
+  panel.className = "hselect-panel";
+  panel.id = id + "Panel";
+  panel.hidden = true;
+  const searchWrap = document.createElement("div");
+  searchWrap.className = "hselect-search";
+  const searchInput = document.createElement("input");
+  searchInput.type = "search";
+  searchInput.placeholder = opts.searchPlaceholder || "Search…";
+  searchInput.setAttribute("aria-label", opts.searchLabel || "Search options");
+  searchInput.autocomplete = "off";
+  searchWrap.appendChild(searchInput);
+  const list = document.createElement("div");
+  list.className = "hselect-list";
+  list.id = id + "List";
+  list.setAttribute("role", "listbox");
+  list.tabIndex = -1;
+  if (opts.labelledby) list.setAttribute("aria-labelledby", opts.labelledby);
+  panel.append(searchWrap, list);
+  if (!opts.searchable) searchWrap.hidden = true;
+  const labelText = opts.ariaLabel || opts.label || (opts.labelledby && $(opts.labelledby) ? $(opts.labelledby).textContent.trim() : "");
+  let stateValue = "", options = [], disabled = false;
+  let isOpen = false, filtered = [], activeIndex = -1;
+  const placeholder = opts.placeholder || "Select…";
+  let ctrl = null;
+  function updateTrigger() {
+    const selected = options.find((o) => o.value === stateValue);
+    if (selected) {
+      valueSpan.textContent = selected.label;
+      valueSpan.classList.remove("hselect-placeholder");
+      trigger.title = selected.hint || "";
+    } else {
+      valueSpan.textContent = placeholder;
+      valueSpan.classList.add("hselect-placeholder");
+      trigger.title = "";
+    }
+    trigger.setAttribute("aria-label", (labelText ? labelText + ": " : "") + (selected ? selected.label : placeholder));
+  }
+  function updateActive(scroll) {
+    const nodes = list.querySelectorAll(".hselect-opt");
+    nodes.forEach((n, i) => n.classList.toggle("active", i === activeIndex));
+    const focusTarget = opts.searchable ? searchInput : list;
+    if (activeIndex >= 0 && nodes[activeIndex]) {
+      focusTarget.setAttribute("aria-activedescendant", nodes[activeIndex].id);
+      if (scroll) nodes[activeIndex].scrollIntoView({ block: "nearest" });
+    } else {
+      focusTarget.removeAttribute("aria-activedescendant");
+    }
+  }
+  function renderList(resetActive) {
+    const q = opts.searchable ? searchInput.value.trim().toLowerCase() : "";
+    filtered = options.filter((o) => !q || (o.label + " " + o.value + " " + o.hint).toLowerCase().includes(q));
+    if (!filtered.length) {
+      list.innerHTML = `<div class="hselect-empty">No matches</div>`;
+      activeIndex = -1;
+      updateActive(false);
+      return;
+    }
+    list.innerHTML = filtered.map((o, i) => `<button type="button" class="hselect-opt" role="option" id="${id}Opt${i}" data-idx="${i}" tabindex="-1" aria-selected="${o.value === stateValue}"><span class="hselect-opt-label">${esc(o.label)}</span>${o.hint ? `<span class="hselect-opt-sub">${esc(o.hint)}</span>` : ""}</button>`).join("");
+    if (resetActive) {
+      const sel = filtered.findIndex((o) => o.value === stateValue);
+      activeIndex = sel >= 0 ? sel : 0;
+    } else if (activeIndex >= 0) {
+      activeIndex = Math.min(activeIndex, filtered.length - 1);
+    } else {
+      const sel = filtered.findIndex((o) => o.value === stateValue);
+      activeIndex = sel >= 0 ? sel : 0;
+    }
+    updateActive(false);
+  }
+  function positionPanel() {
+    if (!isOpen) return;
+    const r = trigger.getBoundingClientRect();
+    const vw = window.innerWidth, vh = window.innerHeight, margin = 8, gap = 4;
+    const desired = opts.searchable ? Math.max(r.width, Math.min(340, vw - 2 * margin)) : r.width;
+    const width = Math.max(120, Math.min(desired, vw - 2 * margin));
+    panel.style.width = width + "px";
+    panel.style.left = Math.max(margin, Math.min(r.left, vw - width - margin)) + "px";
+    panel.style.top = "0px";
+    panel.style.visibility = "hidden";
+    const height = panel.offsetHeight;
+    panel.style.visibility = "";
+    let top = r.bottom + gap;
+    if (top + height > vh - margin) top = r.top - height - gap;
+    panel.style.top = Math.max(margin, Math.min(top, Math.max(margin, vh - height - margin))) + "px";
+  }
+  function onDocDown(e) {
+    if (!isOpen) return;
+    if (panel.contains(e.target) || trigger.contains(e.target)) return;
+    close(false);
+  }
+  function onScroll(e) {
+    if (e.target && panel.contains(e.target)) return;
+    positionPanel();
+  }
+  function openPanel() {
+    if (disabled || isOpen) return;
+    closeOpenHSelect();
+    openHSelectCtrl = ctrl;
+    isOpen = true;
+    searchInput.value = "";
+    mount.classList.add("open");
+    trigger.setAttribute("aria-expanded", "true");
+    const host = mount.closest("dialog") || document.body;
+    if (panel.parentNode !== host) host.appendChild(panel);
+    panel.hidden = false;
+    renderList(true);
+    positionPanel();
+    document.addEventListener("pointerdown", onDocDown, true);
+    window.addEventListener("resize", positionPanel);
+    window.addEventListener("scroll", onScroll, true);
+    setTimeout(() => {
+      if (!isOpen) return;
+      (opts.searchable ? searchInput : list).focus();
+      updateActive(true);
+    }, 0);
+  }
+  function close(restoreFocus) {
+    if (!isOpen) return;
+    isOpen = false;
+    panel.hidden = true;
+    panel.remove();
+    mount.classList.remove("open");
+    trigger.setAttribute("aria-expanded", "false");
+    document.removeEventListener("pointerdown", onDocDown, true);
+    window.removeEventListener("resize", positionPanel);
+    window.removeEventListener("scroll", onScroll, true);
+    if (openHSelectCtrl === ctrl) openHSelectCtrl = null;
+    if (restoreFocus) trigger.focus();
+  }
+  function chooseIndex(idx) {
+    const opt = filtered[idx];
+    if (!opt) return;
+    const changed = opt.value !== stateValue;
+    stateValue = opt.value;
+    updateTrigger();
+    close(true);
+    if (changed && typeof opts.onChange === "function") opts.onChange(opt.value, opt);
+  }
+  function moveActive(delta) {
+    if (!filtered.length) return;
+    if (activeIndex < 0) activeIndex = delta > 0 ? 0 : filtered.length - 1;
+    else activeIndex = Math.max(0, Math.min(filtered.length - 1, activeIndex + delta));
+    updateActive(true);
+  }
+  trigger.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (isOpen) close(true); else openPanel();
+  });
+  trigger.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter" || e.key === " ") {
+      if (!isOpen) {
+        e.preventDefault();
+        openPanel();
+      }
+    }
+  });
+  searchInput.addEventListener("input", () => { renderList(true); });
+  list.addEventListener("click", (e) => {
+    const b = e.target.closest(".hselect-opt");
+    if (!b) return;
+    chooseIndex(Number(b.dataset.idx));
+  });
+  panel.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown") { e.preventDefault(); moveActive(1); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); moveActive(-1); }
+    else if (e.key === "Home") { e.preventDefault(); activeIndex = 0; updateActive(true); }
+    else if (e.key === "End") { e.preventDefault(); activeIndex = filtered.length - 1; updateActive(true); }
+    else if (e.key === "Enter") { e.preventDefault(); chooseIndex(activeIndex); }
+    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(true); }
+    else if (e.key === "Tab") { close(true); }
+  });
+  ctrl = {
+    el: mount,
+    get value() { return stateValue; },
+    set value(v) {
+      stateValue = v == null ? "" : String(v);
+      updateTrigger();
+      if (isOpen) { renderList(false); positionPanel(); }
+    },
+    setOptions(nextOptions, nextValue) {
+      options = (nextOptions || []).map((o) => {
+        if (o == null) return { value: "", label: "", hint: "" };
+        if (typeof o !== "object") return { value: String(o), label: String(o), hint: "" };
+        return {
+          value: o.value == null ? "" : String(o.value),
+          label: o.label == null ? String(o.value ?? "") : String(o.label),
+          hint: o.hint ? String(o.hint) : "",
+        };
+      });
+      if (arguments.length >= 2) stateValue = nextValue == null ? "" : String(nextValue);
+      else if (!options.some((o) => o.value === stateValue)) stateValue = "";
+      updateTrigger();
+      if (isOpen) { renderList(false); positionPanel(); }
+    },
+    setDisabled(nextDisabled) {
+      disabled = !!nextDisabled;
+      trigger.disabled = disabled;
+      if (disabled) close(false);
+    },
+    focus() { trigger.focus(); },
+    close(restoreFocus) { close(!!restoreFocus); },
+    open() { openPanel(); },
+  };
+  ctrl.setOptions(opts.options || [], Object.prototype.hasOwnProperty.call(opts, "value") ? opts.value : "");
+  return ctrl;
+}
+async function loadProviders() {
+  const next = await api("/api/providers");
+  const sig = JSON.stringify(next);
+  if (sig === providersSig) return; // don't rebuild options on polling
+  providers = next;
+  providersSig = sig;
+  const prev = upProviderCtrl.value;
+  upProviderCtrl.setOptions(
+    providers.map((p) => ({ value: p.id, label: p.label, hint: p.custom ? "custom · " + p.id : p.id })),
+    prev && providers.some((p) => p.id === prev) ? prev : ""
+  );
+  syncBasePlaceholder();
+  renderCustomProviders();
+}
+function syncBasePlaceholder() {
+  const p = providers.find((x) => x.id === upProviderCtrl.value);
+  $("upBase").placeholder = p ? p.base_url : "";
+}
+function renderCustomProviders() {
+  const custom = providers.filter((p) => p.custom);
+  const el = $("cpList");
+  if (!custom.length) { el.innerHTML = `<p class="empty">No custom providers yet.</p>`; return; }
+  el.innerHTML = `<div class="table-wrap"><table><caption class="sr-only">Defined custom providers</caption><thead><tr><th scope="col">Label</th><th scope="col">Base URL</th><th scope="col">System One</th><th scope="col">Actions</th></tr></thead><tbody>` +
+    custom.map((p) => `<tr><td><b>${esc(p.label)}</b><span class="sub mono">${esc(p.id)}</span></td><td><code>${esc(p.base_url)}</code></td><td>${p.system_one ? "yes" : "no"}</td><td><div class="actions write-only"><button type="button" class="btn small danger" data-act="delprov" data-id="${esc(p.id)}">Delete</button></div></td></tr>`).join("") +
+    `</tbody></table></div>`;
+}
+
+function renderUpstream(keys) {
+  const el = $("upList");
+  if (!keys.length) { el.innerHTML = `<p class="empty">No provider keys yet.</p>`; return; }
+  const groups = new Map();
+  for (const k of keys) {
+    if (!groups.has(k.provider_name)) groups.set(k.provider_name, []);
+    groups.get(k.provider_name).push(k);
+  }
+  el.innerHTML = [...groups.entries()].map(([name, list]) => {
+    const avail = list.filter((k) => k.available).length;
+    const meta = `${list.length} key${list.length === 1 ? "" : "s"} · ${avail} available`;
+    return `<section class="provider-group" aria-label="${esc(name)} provider keys">
+      <div class="provider-head"><h3>${esc(name)}</h3><span class="provider-meta">${meta}</span></div>
+      <div class="table-wrap"><table><caption class="sr-only">${esc(name)} provider keys</caption><thead><tr><th scope="col">Label and key</th><th scope="col">Status</th><th scope="col">Models</th><th scope="col">Tokens</th><th scope="col">Requests</th><th scope="col">Last probe</th><th scope="col">Actions</th></tr></thead><tbody>` +
+      list.map((k) => `<tr>
+      <td><b>${esc(k.label)}</b><span class="sub mono">${esc(k.masked_key)}</span>${k.custom_base_url ? `<span class="sub mono">${esc(k.custom_base_url)}</span>` : ""}${k.last_error ? `<span class="sub err-text">${esc(k.last_error)}</span>` : ""}</td>
+      <td>${tag(k.status)}</td>
+      <td class="num">${k.models_count || "–"}${(k.models_verified || k.models_blocked) ? `<span class="sub">${k.models_verified || 0} ok${k.models_blocked ? `, ${k.models_blocked} unavailable` : ""}</span>` : ""}${k.verifying ? `<span class="sub">verifying…</span>` : ""}</td>
+      <td class="nowrap">${meter(k.tokens_used, k.token_limit)}</td>
+      <td class="nowrap">${meter(k.requests_used, k.request_limit)}</td>
+      <td class="nowrap"><span class="num">${esc(when(k.last_checked))}</span><span class="sub num">${k.latency_ms || 0} ms</span></td>
+      <td><div class="actions">
+        <button type="button" class="btn small ghost" data-act="probe" data-id="${esc(k.id)}">Probe</button>
+        <button type="button" class="btn small ghost write-only" data-act="verify" data-id="${esc(k.id)}"${k.verifying ? " disabled" : ""}>${k.verifying ? "Verifying…" : "Verify models"}</button>
+        <button type="button" class="btn small ghost write-only" data-act="urename" data-id="${esc(k.id)}" data-label="${esc(k.label)}">Rename</button>
+        <button type="button" class="btn small ghost write-only" data-act="utoggle" data-id="${esc(k.id)}">${k.enabled ? "Disable" : "Enable"}</button>
+        <button type="button" class="btn small ghost write-only" data-act="ureset" data-id="${esc(k.id)}">Reset counters</button>
+        <button type="button" class="btn small danger write-only" data-act="delup" data-id="${esc(k.id)}">Delete</button>
+      </div></td>
+    </tr>`).join("") + `</tbody></table></div></section>`;
+  }).join("");
+  updateVerifyPoll(keys);
+}
+
+let verifyTimer = null;
+function updateVerifyPoll(keys) {
+  const busy = keys.some((k) => k.verifying);
+  if (busy && !verifyTimer) verifyTimer = setInterval(loadAll, 3000);
+  if (!busy && verifyTimer) { clearInterval(verifyTimer); verifyTimer = null; }
+}
+
+function renderRouters(keys) {
+  const el = $("rkList");
+  if (!keys.length) { el.innerHTML = `<p class="empty">None yet. The API stays open until you create one.</p>`; return; }
+  el.innerHTML = `<div class="table-wrap"><table><caption class="sr-only">Active router keys</caption><thead><tr><th scope="col">Label and prefix</th><th scope="col">Status</th><th scope="col">Tokens</th><th scope="col">Requests</th><th scope="col">Created</th><th scope="col">Actions</th></tr></thead><tbody>` +
+    keys.map((k) => `<tr>
+      <td><b>${esc(k.label)}</b><span class="sub mono">${esc(k.key_prefix)}…</span></td>
+      <td>${tag(k.expired ? "expired" : (k.enabled ? "ok" : "disabled"))}</td>
+      <td class="nowrap">${meter(k.tokens_used, k.token_limit)}</td>
+      <td class="nowrap">${meter(k.requests_used, k.request_limit)}</td>
+      <td class="nowrap"><span class="num">${esc(when(k.created_at))}</span>${k.expires_at ? `<span class="sub num">expires ${esc(when(k.expires_at))}</span>` : ""}</td>
+      <td><div class="actions">
+        <button type="button" class="btn small ghost write-only" data-act="rtoggle" data-id="${esc(k.id)}">${k.enabled ? "Disable" : "Enable"}</button>
+        <button type="button" class="btn small ghost write-only" data-act="rreset" data-id="${esc(k.id)}">Reset counters</button>
+        <button type="button" class="btn small danger write-only" data-act="rdel" data-id="${esc(k.id)}">Delete</button>
+      </div></td>
+    </tr>`).join("") + `</tbody></table></div>`;
+}
+
+function renderAccounts(accts) {
+  const el = $("acctList");
+  if (!accts.length) { el.innerHTML = `<p class="empty">No stored accounts yet. Only the bootstrap admin exists.</p>`; return; }
+  closeOpenHSelect();
+  el.innerHTML = `<div class="table-wrap"><table><caption class="sr-only">Stored accounts</caption><thead><tr><th scope="col">Username</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col">Created</th><th scope="col">Actions</th></tr></thead><tbody>` +
+    accts.map((a) => `<tr>
+      <td><b>${esc(a.username)}</b></td>
+      <td><div class="hselect" data-role-for="${esc(a.id)}"></div></td>
+      <td>${tag(a.enabled ? "ok" : "disabled")}</td>
+      <td><span class="num">${esc(when(a.created_at))}</span></td>
+      <td><div class="actions">
+        <button type="button" class="btn small ghost" data-act="atoggle" data-id="${esc(a.id)}">${a.enabled ? "Disable" : "Enable"}</button>
+        <button type="button" class="btn small ghost" data-act="apass" data-id="${esc(a.id)}">Reset password</button>
+        <button type="button" class="btn small danger" data-act="delacct" data-id="${esc(a.id)}">Delete</button>
+      </div></td>
+    </tr>`).join("") + `</tbody></table></div>`;
+  for (const mount of el.querySelectorAll("[data-role-for]")) {
+    const id = mount.dataset.roleFor;
+    const acct = accts.find((a) => a.id === id);
+    createHSelect(mount, {
+      compact: true,
+      options: [{ value: "admin", label: "admin" }, { value: "operator", label: "operator" }],
+      value: acct ? acct.role : "operator",
+      ariaLabel: "Role for " + (acct ? acct.username : "account"),
+      onChange: async (role) => {
+        try {
+          await post(`/api/accounts/${encodeURIComponent(id)}/role`, { role });
+          toast("Role updated.");
+          loadAll();
+        } catch (err) { toast(err.message, "error"); loadAll(); }
+      },
+    });
+  }
+}
+
+function modelProviderNames(m) {
+  return [...new Set(m.providers || [])].sort();
+}
+
+function modelSortCmp(a, b, key) {
+  const byName = () => String(a.canonical || "").localeCompare(String(b.canonical || ""));
+  switch (key) {
+    case "model":
+      return byName();
+    case "available":
+      return ((a.available || 0) - (b.available || 0)) || ((a.total || 0) - (b.total || 0)) || byName();
+    case "checks":
+      return ((a.verified || 0) - (b.verified || 0)) || ((b.blocked || 0) - (a.blocked || 0)) || byName();
+    case "providers":
+      return (modelProviderNames(a).length - modelProviderNames(b).length) ||
+        modelProviderNames(a).join(", ").localeCompare(modelProviderNames(b).join(", ")) || byName();
+    case "bench":
+      return ((a.bench_tps || 0) - (b.bench_tps || 0)) ||
+        ((b.bench_ttft_ms || 0) - (a.bench_ttft_ms || 0)) || byName();
+    default:
+      return 0;
+  }
+}
+
+function modelSortHeader(key, label) {
+  const active = modelSort.key === key;
+  const dir = active ? modelSort.dir : 0;
+  const arrow = active ? (dir > 0 ? "▲" : "▼") : "↕";
+  return `<th scope="col" aria-sort="${active ? (dir > 0 ? "ascending" : "descending") : "none"}"><button type="button" class="sort-btn${active ? " active" : ""}" data-msort="${key}" title="Sort by ${esc(label)}">${esc(label)}<span class="sort-ind" aria-hidden="true">${arrow}</span></button></th>`;
+}
+
+function modelBenchRow(m) {
+  const benches = [...(m.benchmarks || [])].sort((a, b) => {
+    const ha = a.at && a.tps > 0, hb = b.at && b.tps > 0;
+    if (ha !== hb) return ha ? -1 : 1;
+    if (ha) {
+      if (Number(a.tps || 0) !== Number(b.tps || 0)) return Number(b.tps || 0) - Number(a.tps || 0);
+      if (Number(a.ttft_ms || 0) !== Number(b.ttft_ms || 0)) return Number(a.ttft_ms || 0) - Number(b.ttft_ms || 0);
+    }
+    return `${a.provider_name || a.provider || ""}`.localeCompare(`${b.provider_name || b.provider || ""}`);
+  });
+  return benches;
+}
+
+function renderModels(models) {
+  lastModels = models;
+  const prev = playModelCtrl.value;
+  // Hidden models are not offered in the Playground (nor in the API/routing).
+  const opts = [
+    { value: "model-router", label: "model-router (auto)" },
+    { value: "model-router-free", label: "model-router-free (auto)" },
+    { value: "model-router-uncensored", label: "model-router-uncensored (auto)" },
+    ...models.filter((m) => !m.hidden).map((m) => ({ value: m.display_id, label: m.display_id, hint: modelProviderNames(m).join(", ") })),
+  ];
+  playModelCtrl.setOptions(opts, prev && opts.some((o) => o.value === prev) ? prev : "model-router");
+  const el = $("modelList");
+  if (!models.length) { el.innerHTML = `<p class="empty">No verified models yet. Models appear here after a successful verification within the last 30 days — run Verify on a provider key.</p>`; return; }
+  const sorted = modelSort.key
+    ? [...models].sort((a, b) => (modelSort.dir * modelSortCmp(a, b, modelSort.key)) ||
+      String(a.canonical || "").localeCompare(String(b.canonical || "")))
+    : models;
+  const benchBusy = !!(benchJob && benchJob.running);
+  const rows = [];
+  for (const m of sorted) {
+    const total = m.total || 1, pct = Math.round(100 * (m.available || 0) / total);
+    const cls = m.available === 0 ? "bad" : (m.available < m.total ? "warn" : "");
+    const checks = (m.verified || 0) > 0 || (m.blocked || 0) > 0
+      ? `${m.verified ? `<span class="tag ok">${m.verified} verified</span>` : ""}${m.verified && m.blocked ? " " : ""}${m.blocked ? `<span class="tag bad">${m.blocked} unavailable</span>` : ""}`
+      : `<span class="tag neutral">untested</span>`;
+    const hiddenTag = m.hidden ? ` <span class="tag neutral">hidden</span>` : "";
+    const benches = modelBenchRow(m);
+    const benchCount = benches.filter((b) => b.at && b.tps > 0).length;
+    const fast = benchCount ? benches[0] : null;
+    const providerText = modelProviderNames(m).join(", ");
+    const expanded = expandedModels.has(m.canonical);
+    const bench = fast
+      ? `<span class="bench-speed num">${fmtTps(fast.tps)} tok/s</span>` +
+        `<span class="sub">fastest: <b>${esc(fast.provider_name || fast.provider)}</b></span>` +
+        `<span class="sub num">TTFT ${fmt(fast.ttft_ms)} ms${benches.length > 1 ? ` · ${benchCount}/${benches.length} providers` : ""}</span>`
+      : `<span class="tag neutral">not benchmarked</span>${benches.length ? `<span class="sub">${benches.length} provider(s)</span>` : ""}`;
+    const visBtn = m.hidden
+      ? `<button type="button" class="btn small ghost write-only" data-act="mshow" data-id="${esc(m.canonical)}">Unhide</button>`
+      : `<button type="button" class="btn small ghost write-only" data-act="mhide" data-id="${esc(m.canonical)}">Hide</button>`;
+    const benchBtn = `<button type="button" class="btn small ghost write-only" data-act="mbench" data-id="${esc(m.canonical)}" title="Benchmarks this model once per provider using any available key, with the same short streaming prompt (max 48 tokens)"${benchBusy ? " disabled" : ""}>Benchmark</button>`;
+    const expBtn = benches.length
+      ? `<button type="button" class="exp-btn" data-act="mexpand" data-id="${esc(m.canonical)}" aria-expanded="${expanded}" aria-label="${expanded ? "Hide" : "Show"} provider benchmarks for ${esc(m.display_id)}">${expanded ? "▾" : "▸"}</button>`
+      : "";
+    rows.push(`<tr class="model-row${m.hidden ? " model-hidden" : ""}" data-canonical="${esc(m.canonical)}"><td><div class="model-name-row">${expBtn}<button type="button" class="copy" data-copy="${esc(m.display_id)}" title="Select to copy this model id">${esc(m.display_id)}</button>${hiddenTag}</div></td>
+      <td><span class="meter ${cls}"><i style="width:${pct}%"></i></span><span class="meter-text">${m.available}/${m.total}</span></td>
+      <td>${checks}</td>
+      <td>${esc(providerText)}</td>
+      <td>${bench}</td><td><div class="actions">${benchBtn}${visBtn}</div></td></tr>`);
+    if (expanded && benches.length) rows.push(renderBenchPanel(m, benches, benchCount));
+  }
+  el.innerHTML = `<div class="table-wrap"><table><caption class="sr-only">Discovered models</caption><thead><tr>${modelSortHeader("model", "Model")}${modelSortHeader("available", "Available")}${modelSortHeader("checks", "Model checks")}${modelSortHeader("providers", "Providers")}${modelSortHeader("bench", "Fastest benchmark")}<th scope="col">Actions</th></tr></thead><tbody>` +
+    rows.join("") + `</tbody></table></div>`;
+  applyModelFilter();
+}
+
+function renderBenchPanel(m, benches, benchCount) {
+  const maxTps = Math.max(1, ...benches.map((b) => Number(b.tps || 0)));
+  const rows = benches.map((b, idx) => {
+    const has = !!(b.at && b.tps > 0);
+    const pct = has ? Math.max(2, Math.round(100 * Number(b.tps) / maxTps)) : 0;
+    const fastest = has && idx === 0;
+    return `<tr class="${has ? "" : "bench-missing"}">
+      <td><b>${esc(b.provider_name || b.provider)}</b></td>
+      <td>${b.available ? `<span class="tag ok">available</span>` : `<span class="tag neutral">unavailable</span>`}</td>
+      <td class="num">${has ? `<span class="bench-bar"><i style="width:${pct}%"></i></span><span class="bench-speed">${fmtTps(b.tps)} tok/s</span>${fastest ? ` <span class="tag ok">fastest</span>` : ""}` : `<span class="tag neutral">not benchmarked</span>`}</td>
+      <td class="num">${has ? `${fmt(b.ttft_ms)} ms` : "–"}</td>
+      <td class="num">${has ? esc(when(b.at)) : "–"}</td>
+    </tr>`;
+  }).join("");
+  return `<tr class="bench-detail" data-parent="${esc(m.canonical)}"><td colspan="6">
+    <div class="bench-panel">
+      <div class="bench-panel-head">
+        <strong>Provider speed benchmarks for ${esc(m.canonical)}</strong>
+        <span class="note">${fmt(benchCount)}/${fmt(benches.length)} providers benchmarked · one available key per provider · same prompt/max 48 tokens · fastest first; routing prefers the fastest provider</span>
+      </div>
+      <div class="table-wrap"><table class="bench-table"><caption class="sr-only">Provider benchmarks for ${esc(m.canonical)}</caption>
+        <thead><tr><th scope="col">Provider</th><th scope="col">Status</th><th scope="col">Throughput</th><th scope="col">TTFT</th><th scope="col">Last benchmark</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>
+    </div>
+  </td></tr>`;
+}
+
+function applyModelFilter() {
+  const q = ($("modelFilter").value || "").toLowerCase().trim();
+  for (const tr of $("modelList").querySelectorAll("tbody tr.model-row")) {
+    const detail = tr.nextElementSibling && tr.nextElementSibling.classList.contains("bench-detail") ? tr.nextElementSibling : null;
+    const hay = (tr.textContent + (detail ? " " + detail.textContent : "")).toLowerCase();
+    const match = q === "" || hay.includes(q);
+    tr.hidden = !match;
+    if (detail) detail.hidden = !match;
+  }
+}
+
+function drawDays(byDay, instant) {
+  const cv = $("chartDays"), ctx = cv.getContext("2d");
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const W = cv.clientWidth || 600, H = 190;
+  cv.width = W * dpr; cv.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  cancelAnimationFrame(chartAnim);
+  if (!byDay || !byDay.length) { chartSig = ""; ctx.clearRect(0, 0, W, H); return; }
+  // Grow bars only when the data actually changed (or on first paint); resize
+  // and unchanged background refreshes redraw instantly.
+  const sig = byDay.map((d) => d.tokens).join(",");
+  const animate = !instant && !reduceMotion() && sig !== chartSig;
+  chartSig = sig;
+  const css = getComputedStyle(document.documentElement);
+  const signal = css.getPropertyValue("--signal").trim();
+  const soft = css.getPropertyValue("--ink-soft").trim();
+  const rule = css.getPropertyValue("--rule").trim();
+  const fontMono = css.getPropertyValue("--font-mono").trim();
+  const left = 4, right = 4, top = 18, base = H - 24;
+  const plotW = W - left - right, plotH = base - top;
+  const max = Math.max(1, ...byDay.map((d) => d.tokens));
+  const bw = plotW / byDay.length;
+  const paint = (prog) => {
+    ctx.clearRect(0, 0, W, H);
+    ctx.lineWidth = 1; ctx.strokeStyle = rule;
+    for (let g = 1; g <= 3; g++) {
+      const y = Math.round(base - plotH * g / 3) + 0.5;
+      ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(W - right, y); ctx.stroke();
+    }
+    ctx.beginPath(); ctx.moveTo(left, base + 0.5); ctx.lineTo(W - right, base + 0.5); ctx.strokeStyle = soft; ctx.stroke();
+    ctx.font = "10px " + fontMono;
+    ctx.textAlign = "center";
+    byDay.forEach((d, i) => {
+      const cx = left + bw * i + bw / 2;
+      const barW = Math.max(3, Math.min(24, bw * 0.5));
+      const h = Math.round(plotH * d.tokens / max * prog);
+      if (h > 0) { ctx.fillStyle = signal; ctx.fillRect(Math.round(cx - barW / 2), base - h, Math.round(barW), h); }
+      if (i % 2 === 0 || byDay.length <= 7) { ctx.fillStyle = soft; ctx.fillText(d.date.slice(5), cx, H - 7); }
+      if (d.tokens > 0) { ctx.fillStyle = soft; ctx.fillText(fmtTok(Math.round(d.tokens * prog)), cx, Math.max(11, base - h - 4)); }
+    });
+  };
+  if (!animate) { paint(1); return; }
+  const t0 = performance.now(), dur = 480;
+  const step = (now) => {
+    const p = Math.min(1, (now - t0) / dur), e = 1 - Math.pow(1 - p, 3);
+    paint(e);
+    if (p < 1) chartAnim = requestAnimationFrame(step);
+  };
+  chartAnim = requestAnimationFrame(step);
+}
+
+function renderStats(s) {
+  lastStats = s;
+  tick($("stTokens"), Number(s.total_tokens || 0), fmtTok);
+  $("stTokens").title = fmt(s.total_tokens) + " tokens";
+  $("stTokensToday").textContent = fmtTok(s.today_tokens) + " today";
+  tick($("stReq"), Number(s.total_requests || 0), fmt);
+  $("stReqToday").textContent = fmt(s.today_requests) + " today";
+  const rateText = s.total_requests > 0 ? fmtPct(s.success_rate) + "%" : "–";
+  if ($("stSuccess").textContent !== rateText) $("stSuccess").textContent = rateText;
+  $("stSuccessSub").textContent = s.total_requests > 0
+    ? `${fmt(Math.max(0, (s.total_requests || 0) - (s.errors || 0)))} ok / ${fmt(s.total_requests)} requests`
+    : "no requests yet";
+  $("stKeys").textContent = `${s.active_keys}/${s.total_keys}`;
+  $("stKeysSub").textContent = s.total_keys === 0 ? "add a provider key" : "enabled and healthy";
+  tick($("stModels"), Number(s.models_exposed || 0), fmt);
+  drawDays(s.by_day || []);
+  hbars($("topModels"), (s.by_model || []).slice(0, 8));
+  hbars($("byProvider"), s.by_provider || []);
+  const rec = (s.recent || []).slice(0, 10);
+  const rw = $("recentWrap");
+  if (!rec.length) { rw.innerHTML = `<p class="empty">Nothing yet.</p>`; }
+  else {
+    rw.innerHTML = `<div class="table-wrap"><table><caption class="sr-only">Recent requests, newest first</caption><thead><tr><th scope="col">Time</th><th scope="col">Model</th><th scope="col">Provider</th><th scope="col">Tokens</th><th scope="col">Status</th><th scope="col">Latency</th></tr></thead><tbody>` +
+      rec.map((e) => `<tr><td class="num nowrap">${esc(when(e.ts))}</td><td>${esc(e.model)}${e.actual_model && e.actual_model !== e.model ? `<span class="sub">actual ${esc(e.actual_model)}</span>` : ""}</td><td>${esc(e.provider || "–")}</td><td class="num nowrap" title="${fmt(e.total_tokens)} tokens">${fmtTok(e.total_tokens)}</td><td>${tag(e.status === "ok" ? "ok" : "error")}</td><td class="num nowrap">${fmt(e.latency_ms)} ms</td></tr>`).join("") +
+      `</tbody></table></div>`;
+  }
+  const origin = s.display_host ? `http://${s.display_host}:${s.port}` : location.origin;
+  $("baseUrl").textContent = origin + "/v1";
+  $("anthropicBase").textContent = origin;
+  $("mcpUrl").textContent = origin + "/mcp";
+}
+
+async function loadMe() {
+  try {
+    const me = await api("/api/me");
+    const sig = JSON.stringify(me);
+    if (sig !== meSig) {
+      meSig = sig;
+      $("meBadge").innerHTML = (me.username.toLowerCase() === me.role
+        ? '<span class="tag neutral">' + esc(me.role) + '</span>'
+        : esc(me.username) + ' <span class="tag neutral">' + esc(me.role) + '</span>');
+    }
+    $("navAccounts").hidden = me.role !== "admin";
+    return me;
+  } catch (e) { console.error(e); return null; }
+}
+
+async function loadUpstream() {
+  const keys = await api("/api/upstream-keys");
+  const sig = JSON.stringify(keys);
+  if (sig === upstreamSig) return;
+  upstreamSig = sig;
+  renderUpstream(keys);
+}
+async function loadRouters() {
+  const keys = await api("/api/router-keys");
+  const sig = JSON.stringify(keys);
+  if (sig === routersSig) return;
+  routersSig = sig;
+  renderRouters(keys);
+}
+async function loadModels() {
+  let models;
+  try { models = await api("/api/models"); } catch (e) { console.error(e); return; }
+  try { benchJob = await api("/api/models/benchmark"); } catch (e) { benchJob = { running: false }; }
+  if (!benchJob || !benchJob.running) benchJob = { running: false, total: benchJob?.total || 0, done: benchJob?.done || 0, failed: benchJob?.failed || 0 };
+  const mSig = JSON.stringify(models);
+  const busy = !!benchJob.running;
+  if (mSig !== modelsSig || busy !== modelsBusy) {
+    modelsSig = mSig;
+    modelsBusy = busy;
+    renderModels(models);
+  }
+  const statusEl = $("benchStatus"), allBtn = $("benchAllBtn");
+  if (allBtn) allBtn.disabled = !!benchJob.running;
+  if (statusEl) {
+    const active = benchJob.running ? [benchJob.current, benchJob.current_provider].filter(Boolean).join(" · ") : "";
+    const text = benchJob.running
+      ? `Benchmarking ${fmt(benchJob.done)}/${fmt(benchJob.total)} provider checks` + (benchJob.failed ? ` · ${fmt(benchJob.failed)} failed` : "") + (active ? ` · ${active}` : "")
+      : "";
+    if (statusEl.textContent !== text) statusEl.textContent = text;
+  }
+  if (benchJob.running) {
+    if (!benchPoll) benchPoll = setTimeout(() => { benchPoll = 0; loadModels(); }, 1500);
+  } else {
+    if (benchPoll) { clearTimeout(benchPoll); benchPoll = 0; }
+    if (benchWatch) {
+      benchWatch = false;
+      toast(benchJob.failed ? `Benchmark finished with ${fmt(benchJob.failed)} failure(s).` : "Benchmark finished.");
+      loadUpstream();
+      loadStats();
+    }
+  }
+}
+
+async function loadRequests() {
+  try {
+    requestEvents = await api("/api/requests");
+    const prev = reqProviderCtrl.value;
+    const provs = [...new Set(requestEvents.map((e) => e.provider).filter(Boolean))].sort();
+    reqProviderCtrl.setOptions([{ value: "", label: "All" }, ...provs.map((p) => ({ value: p, label: p }))], prev && provs.includes(prev) ? prev : "");
+    renderRequests();
+  } catch (e) {
+    $("reqList").innerHTML = `<p class="empty">${esc(e.message || "Could not load request history.")}</p>`;
+  }
+}
+
+function renderRequests() {
+  const el = $("reqList");
+  const q = ($("reqSearch").value || "").trim().toLowerCase();
+  const status = reqStatusCtrl.value, provider = reqProviderCtrl.value, sort = reqSortCtrl.value;
+  const rows = (requestEvents || []).filter((e) => {
+    if (status && (e.status === "ok" ? "ok" : "error") !== status) return false;
+    if (provider && e.provider !== provider) return false;
+    if (q) {
+      const hay = [e.model, e.actual_model, e.provider, e.status, e.router_id, e.upstream_id].filter(Boolean).join(" ").toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  switch (sort) {
+    case "oldest": rows.sort((a, b) => (a.ts || 0) - (b.ts || 0)); break;
+    case "slowest": rows.sort((a, b) => (b.latency_ms || 0) - (a.latency_ms || 0)); break;
+    case "fastest": rows.sort((a, b) => (a.latency_ms || 0) - (b.latency_ms || 0)); break;
+    case "tokens": rows.sort((a, b) => (b.total_tokens || 0) - (a.total_tokens || 0)); break;
+    case "tokens-asc": rows.sort((a, b) => (a.total_tokens || 0) - (b.total_tokens || 0)); break;
+    default: rows.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+  }
+  if (!rows.length) {
+    el.innerHTML = `<p class="empty">${requestEvents.length ? "No requests match these filters." : "No requests yet."}</p>`;
+    return;
+  }
+  el.innerHTML = `<div class="table-wrap"><table><caption class="sr-only">Request history — ${fmt(rows.length)} matching of ${fmt(requestEvents.length)} stored</caption><thead><tr><th scope="col">Time</th><th scope="col">Model</th><th scope="col">Provider</th><th scope="col">Prompt tokens</th><th scope="col">Completion tokens</th><th scope="col">Total tokens</th><th scope="col">Status</th><th scope="col">Latency</th></tr></thead><tbody>` +
+    rows.map((e) => `<tr><td class="num nowrap">${esc(when(e.ts))}</td><td>${esc(e.model)}${e.actual_model && e.actual_model !== e.model ? `<span class="sub">actual ${esc(e.actual_model)}</span>` : ""}</td><td>${esc(e.provider || "–")}</td><td class="num nowrap" title="${fmt(e.prompt_tokens)} tokens">${fmtTok(e.prompt_tokens)}</td><td class="num nowrap" title="${fmt(e.completion_tokens)} tokens">${fmtTok(e.completion_tokens)}</td><td class="num nowrap" title="${fmt(e.total_tokens)} tokens">${fmtTok(e.total_tokens)}</td><td>${tag(e.status === "ok" ? "ok" : "error")}</td><td class="num nowrap">${fmt(e.latency_ms)} ms</td></tr>`).join("") +
+    `</tbody></table></div>`;
+}
+async function loadStats() {
+  const s = await api("/api/stats");
+  const sig = JSON.stringify(s);
+  if (sig === statsSig) return;
+  statsSig = sig;
+  renderStats(s);
+}
+async function loadAccounts() {
+  if ($("navAccounts").hidden) { $("acctList").innerHTML = `<p class="empty">Accounts are admin-only.</p>`; return; }
+  try {
+    const accts = await api("/api/accounts");
+    const sig = JSON.stringify(accts);
+    if (sig === accountsSig) return;
+    accountsSig = sig;
+    renderAccounts(accts);
+  }
+  catch (e) { $("acctList").innerHTML = `<p class="empty">Accounts are admin-only.</p>`; }
+}
+
+async function loadAll() {
+  for (const fn of [loadStats, loadProviders, loadUpstream, loadRouters, loadModels, loadMe, loadAccounts]) {
+    try { await fn(); } catch (e) { console.error(e); }
+  }
+}
+
+function show(view, push) {
+  if (!titles[view]) view = "dashboard";
+  document.body.dataset.view = view;
+  for (const btn of $("nav").querySelectorAll("button")) {
+    if (btn.dataset.view === view) btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
+  }
+  const changed = activeView !== view, firstPaint = activeView === null;
+  for (const sec of document.querySelectorAll("main > section")) {
+    const match = sec.id === "view-" + view;
+    sec.hidden = !match;
+    if (!match) { sec.classList.remove("view-enter"); continue; }
+    if (firstPaint) { sec.classList.remove("view-enter"); continue; }
+    if (changed) {
+      sec.classList.remove("view-enter");
+      void sec.offsetWidth; // reflow so the enter animation restarts on every switch
+      sec.classList.add("view-enter");
+    }
+  }
+  activeView = view;
+  if (changed) window.scrollTo(0, 0); // every newly shown view starts at the top
+  document.title = titles[view] + " · Model Router";
+  if (location.hash.slice(1) !== view) {
+    if (push) history.pushState(null, "", "#" + view);
+    else history.replaceState(null, "", "#" + view);
+  }
+  if (view === "requests" && changed) loadRequests();
+}
+$("nav").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-view]");
+  if (!btn) return;
+  show(btn.dataset.view, true);
+  loadAll();
+});
+// popstate and hashchange both fire on back/forward between hash views; coalesce
+// them into one show/load so history navigation doesn't double-fetch or flicker.
+let locPending = 0;
+const showFromLocation = () => {
+  if (locPending) return;
+  locPending = requestAnimationFrame(() => { locPending = 0; show(location.hash.slice(1), false); loadAll(); });
+};
+window.addEventListener("popstate", showFromLocation);
+window.addEventListener("hashchange", showFromLocation);
+window.addEventListener("pageshow", (e) => { if (e.persisted) location.reload(); });
+
+$("upForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (!upProviderCtrl.value) { toast("Choose a provider first.", "error"); upProviderCtrl.focus(); return; }
+  try {
+    await post("/api/upstream-keys", {
+      provider: upProviderCtrl.value, label: $("upLabel").value.trim(),
+      api_key: $("upKey").value, base_url: $("upBase").value.trim(),
+      token_limit: Number($("upTokenLimit").value || 0), request_limit: Number($("upReqLimit").value || 0),
+    });
+    $("upKey").value = ""; $("upLabel").value = ""; $("upBase").value = "";
+    toast("Key added and encrypted. Probing and verifying its models now; status updates shortly.");
+    loadAll();
+  } catch (err) { toast(err.message, "error"); }
+});
+
+$("cpForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await post("/api/providers", { label: $("cpLabel").value.trim(), base_url: $("cpBase").value.trim(), system_one: $("cpSystemOne").checked });
+    $("cpLabel").value = ""; $("cpBase").value = ""; $("cpSystemOne").checked = false;
+    toast("Custom provider added.");
+    await loadProviders();
+    loadAll();
+  } catch (err) { toast(err.message, "error"); }
+});
+
+$("rkForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  let expires = 0;
+  if ($("rkExpires").value) expires = Math.floor(new Date($("rkExpires").value + "T23:59:59").getTime() / 1000);
+  try {
+    const res = await post("/api/router-keys", {
+      label: $("rkLabel").value.trim(), token_limit: Number($("rkTokenLimit").value || 0),
+      request_limit: Number($("rkReqLimit").value || 0), expires_at: expires,
+    });
+    $("rkLabel").value = ""; $("rkExpires").value = "";
+    $("createdKey").textContent = res.key;
+    $("createdNotice").hidden = false;
+    loadAll();
+  } catch (err) { toast(err.message, "error"); }
+});
+$("copyKeyBtn").addEventListener("click", () => copyText($("createdKey").textContent, "Router key"));
+$("dismissCreated").addEventListener("click", () => { $("createdKey").textContent = ""; $("createdNotice").hidden = true; });
+
+$("acctForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    await post("/api/accounts", { username: $("acctUser").value.trim(), password: $("acctPass").value, role: acctRoleCtrl.value });
+    $("acctUser").value = ""; $("acctPass").value = "";
+    toast("Account created.");
+    loadAll();
+  } catch (err) { toast(err.message, "error"); }
+});
+
+$("probeAllBtn").addEventListener("click", async () => {
+  try { await post("/api/probe-all"); toast("Probing every enabled key now."); setTimeout(loadAll, 1200); }
+  catch (err) { toast(err.message, "error"); }
+});
+
+$("verifyAllBtn").addEventListener("click", async () => {
+  try {
+    const r = await post("/api/verify-models");
+    if (r.started) { toast("Verifying models for all enabled keys. Minimal test requests are being sent."); loadAll(); }
+    else toast("No enabled keys with probed models to verify.");
+  } catch (err) { toast(err.message, "error"); }
+});
+
+const actHandlers = {
+  probe: (id) => post(`/api/upstream-keys/${encodeURIComponent(id)}/probe`),
+  verify: (id) => post(`/api/upstream-keys/${encodeURIComponent(id)}/verify-models`),
+  urename: async (id, b) => {
+    const label = await uiDialog({
+      title: "Rename provider key", message: "New label for this provider key:",
+      input: true, inputLabel: "Label", inputValue: b ? (b.dataset.label || "") : "", confirmText: "Rename",
+    });
+    if (label === null) return;
+    return post(`/api/upstream-keys/${encodeURIComponent(id)}/rename`, { label: label.trim() });
+  },
+  utoggle: (id) => post(`/api/upstream-keys/${encodeURIComponent(id)}/toggle`),
+  ureset: (id) => post(`/api/upstream-keys/${encodeURIComponent(id)}/reset`),
+  delup: async (id) => { if (await uiDialog({ title: "Delete provider key?", message: "This provider key and its stored secret will be removed.", confirmText: "Delete", danger: true })) return del(`/api/upstream-keys/${encodeURIComponent(id)}`); },
+  rtoggle: (id) => post(`/api/router-keys/${encodeURIComponent(id)}/toggle`),
+  rreset: (id) => post(`/api/router-keys/${encodeURIComponent(id)}/reset`),
+  rdel: async (id) => { if (await uiDialog({ title: "Delete router key?", message: "Apps using this router key will stop working.", confirmText: "Delete", danger: true })) return del(`/api/router-keys/${encodeURIComponent(id)}`); },
+  delprov: async (id) => { if (await uiDialog({ title: "Delete custom provider?", message: "Custom providers with keys using them must have those keys deleted first.", confirmText: "Delete", danger: true })) return del(`/api/providers/${encodeURIComponent(id)}`); },
+  atoggle: (id) => post(`/api/accounts/${encodeURIComponent(id)}/toggle`),
+  apass: async (id) => {
+    const pw = await uiDialog({
+      title: "Reset password", message: "New password, at least 8 characters:",
+      input: true, inputLabel: "New password", inputType: "password", confirmText: "Reset password",
+    });
+    if (!pw) return;
+    return post(`/api/accounts/${encodeURIComponent(id)}/password`, { password: pw });
+  },
+  delacct: async (id) => { if (await uiDialog({ title: "Delete account?", message: "This account will lose access and its sessions will be removed.", confirmText: "Delete", danger: true })) return del(`/api/accounts/${encodeURIComponent(id)}`); },
+  mhide: (id) => post("/api/models/hide", { model: id, hidden: true }),
+  mshow: (id) => post("/api/models/hide", { model: id, hidden: false }),
+  mbench: (id) => post("/api/models/benchmark", { model: id }),
+};
+document.addEventListener("click", async (e) => {
+  const from = e.target.closest("button[data-copy-from]");
+  if (from) { copyText($(from.dataset.copyFrom).textContent, "URL"); return; }
+  const sb = e.target.closest("button[data-msort]");
+  if (sb) {
+    const key = sb.dataset.msort;
+    modelSort = modelSort.key === key
+      ? { key, dir: -modelSort.dir }
+      : { key, dir: MODEL_SORT_FIRST[key] || 1 };
+    renderModels(lastModels);
+    return;
+  }
+  const b = e.target.closest("button[data-act]");
+  if (b) {
+    if (b.dataset.act === "mexpand") {
+      const id = b.dataset.id;
+      if (expandedModels.has(id)) expandedModels.delete(id); else expandedModels.add(id);
+      renderModels(lastModels);
+      return;
+    }
+    const fn = actHandlers[b.dataset.act];
+    if (!fn) return;
+    b.disabled = true;
+    try {
+      const res = fn(b.dataset.id, b);
+      if (res) {
+        await res;
+        if (b.dataset.act === "delprov") await loadProviders();
+        if (b.dataset.act === "verify") toast("Verifying models for this key. Minimal test requests are being sent.");
+        if (b.dataset.act === "mbench") { benchWatch = true; toast("Benchmarking model once per provider using an available key (same tiny prompt)."); }
+      }
+    } catch (err) { toast(err.message, "error"); }
+    b.disabled = false;
+    loadAll();
+    return;
+  }
+  const cp = e.target.closest("[data-copy]");
+  if (cp) copyText(cp.dataset.copy, "Model id");
+});
+$("modelFilter").addEventListener("input", applyModelFilter);
+$("resetStatsBtn").addEventListener("click", async () => {
+  if (!(await uiDialog({
+    title: "Reset dashboard stats?",
+    message: "This clears request history and resets token/request counters on every provider key and router key. Provider keys, models, settings and limits are kept.",
+    confirmText: "Reset stats", danger: true,
+  }))) return;
+  const btn = $("resetStatsBtn");
+  btn.disabled = true;
+  try {
+    await post("/api/stats/reset", {});
+    requestEvents = [];
+    toast("Stats reset.");
+    await loadAll();
+  } catch (err) { toast(err.message, "error"); }
+  btn.disabled = false;
+});
+$("benchAllBtn").addEventListener("click", async () => {
+  const ok = await uiDialog({
+    title: "Benchmark all models?",
+    message: "This sends one identical short streaming request (max 48 output tokens) for every verified provider key of every non-hidden model. It spends real provider quota and tokens, can take several minutes, and may trigger rate limits.\n\nOnly TTFT and Tok/s results are stored per provider key — prompts and responses are never saved.",
+    confirmText: "Start benchmark", danger: true,
+  });
+  if (!ok) return;
+  const btn = $("benchAllBtn");
+  btn.disabled = true;
+  try {
+    const r = await post("/api/models/benchmark-all");
+    benchWatch = true;
+    toast(`Benchmarking ${fmt(r.total)} model/provider pair(s)…`);
+    await loadModels();
+  } catch (err) { toast(err.message, "error"); }
+  btn.disabled = !!(benchJob && benchJob.running);
+});
+$("reqSearch").addEventListener("input", renderRequests);
+$("refreshRequests").addEventListener("click", loadRequests);
+$("viewAllRequests").addEventListener("click", () => show("requests", true));
+
+$("playSend").addEventListener("click", async () => {
+  const btn = $("playSend"), meta = $("playMeta"), out = $("playOut");
+  btn.disabled = true; meta.textContent = "Sending…"; out.textContent = "";
+  const body = { model: playModelCtrl.value.trim() || "model-router", messages: [{ role: "user", content: $("playPrompt").value }] };
+  if (playThinkingCtrl.value) body.thinking_mode = playThinkingCtrl.value;
+  const headers = { "Content-Type": "application/json" };
+  try {
+    const r = await fetch("/api/playground/chat", { method: "POST", headers, body: JSON.stringify(body) });
+    if (r.status === 401) { location.assign("/login"); return; }
+    const text = await r.text();
+    let j = null; try { j = JSON.parse(text); } catch (e) {}
+    meta.textContent = `HTTP ${r.status}, actual model ${r.headers.get("x-model-router-actual-model") || "–"}, provider ${r.headers.get("x-model-router-provider") || "–"}`;
+    out.textContent = j && j.choices && j.choices[0] && j.choices[0].message && typeof j.choices[0].message.content === "string"
+      ? j.choices[0].message.content
+      : (j ? JSON.stringify(j, null, 2) : text);
+    loadStats();
+  } catch (err) { meta.textContent = "Request failed"; out.textContent = String(err.message || err); }
+  btn.disabled = false;
+});
+
+$("themeBtn").addEventListener("click", openThemePicker);
+$("themeDialogClose").addEventListener("click", () => closeDialogEl($("themeDialog")));
+$("themeDialogDone").addEventListener("click", () => closeDialogEl($("themeDialog")));
+$("themeDialog").addEventListener("cancel", (e) => { e.preventDefault(); closeDialogEl($("themeDialog")); });
+$("themeDialog").addEventListener("click", (e) => { if (e.target === e.currentTarget) closeDialogEl($("themeDialog")); });
+$("modeControl").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-mode-pick]");
+  if (!btn) return;
+  applyMode(btn.dataset.modePick, true);
+  renderThemePicker();
+});
+$("themeGrid").addEventListener("click", (e) => {
+  const pick = e.target.closest("[data-theme-pick]");
+  if (!pick) return;
+  applyTheme(pick.dataset.themePick, true);
+  syncThemeCardStates();
+});
+$("customThemeGrid").addEventListener("click", (e) => {
+  const edit = e.target.closest("[data-theme-edit]");
+  if (edit) { openThemeEditor(edit.dataset.themeEdit); return; }
+  const pick = e.target.closest("[data-theme-pick]");
+  if (!pick) return;
+  applyTheme(pick.dataset.themePick, true);
+  syncThemeCardStates();
+});
+$("newThemeBtn").addEventListener("click", () => openThemeEditor(null));
+$("teModeControl").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-te-mode]");
+  if (!btn) return;
+  setEditorMode(btn.dataset.teMode);
+});
+$("themeEditorClose").addEventListener("click", () => closeDialogEl($("themeEditor")));
+$("teCancel").addEventListener("click", () => closeDialogEl($("themeEditor")));
+$("themeEditor").addEventListener("cancel", (e) => { e.preventDefault(); closeDialogEl($("themeEditor")); });
+$("themeEditor").addEventListener("click", (e) => { if (e.target === e.currentTarget) closeDialogEl($("themeEditor")); });
+$("themeEditorForm").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const name = $("teName").value.trim();
+  if (!name) { toast("Enter a theme name.", "error"); $("teName").focus(); return; }
+  const base = teBaseCtrl.value;
+  if (!CUSTOM_STYLES.includes(base)) { toast("Choose a valid base style.", "error"); return; }
+  captureEditorColors();
+  const tokens = { light: parseTokenSet(editorTokens.light), dark: parseTokenSet(editorTokens.dark) };
+  if (!tokens.light || !tokens.dark) { toast("Choose a valid color for every light and dark token.", "error"); return; }
+  if (editingThemeId) {
+    const c = customThemes.find((x) => x.id === editingThemeId);
+    if (!c) { toast("That custom theme no longer exists.", "error"); closeDialogEl($("themeEditor")); return; }
+    c.name = name; c.base = base; c.tokens = tokens;
+    if (!saveCustomThemes()) return;
+    if (theme === "custom:" + c.id) applyAppearance(false);
+    toast("Theme updated.");
+  } else {
+    const c = { id: newCustomThemeId(), name, base, tokens };
+    customThemes.push(c);
+    if (!saveCustomThemes()) { customThemes.pop(); return; }
+    applyTheme("custom:" + c.id, true);
+    toast("Custom theme created.");
+  }
+  closeDialogEl($("themeEditor"));
+});
+$("teDelete").addEventListener("click", async () => {
+  const c = customThemes.find((x) => x.id === editingThemeId);
+  if (!c) return;
+  closeDialogEl($("themeEditor"));
+  const ok = await uiDialog({
+    title: "Delete custom theme?",
+    message: `Delete “${c.name}”? This only removes it from this browser.`,
+    confirmText: "Delete", danger: true,
+  });
+  if (!ok) return;
+  customThemes = customThemes.filter((x) => x.id !== c.id);
+  saveCustomThemes();
+  if (theme === "custom:" + c.id) { theme = "classic"; applyAppearance(true); }
+  toast("Custom theme deleted.");
+  openThemePicker();
+});
+const upProviderCtrl = createHSelect($("upProvider"), {
+  searchable: true,
+  placeholder: "Select a provider…",
+  searchLabel: "Search providers",
+  labelledby: "upProviderLabel",
+  ariaLabel: "Provider",
+  onChange: () => syncBasePlaceholder(),
+});
+const acctRoleCtrl = createHSelect($("acctRole"), {
+  options: [{ value: "operator", label: "operator" }, { value: "admin", label: "admin" }],
+  value: "operator",
+  labelledby: "acctRoleLabel",
+  ariaLabel: "Role",
+});
+const reqStatusCtrl = createHSelect($("reqStatus"), {
+  options: [{ value: "", label: "All" }, { value: "ok", label: "ok" }, { value: "error", label: "error" }],
+  value: "",
+  labelledby: "reqStatusLabel",
+  ariaLabel: "Status",
+  onChange: () => renderRequests(),
+});
+const reqProviderCtrl = createHSelect($("reqProvider"), {
+  options: [{ value: "", label: "All" }],
+  value: "",
+  searchable: true,
+  placeholder: "All",
+  searchLabel: "Search providers",
+  labelledby: "reqProviderLabel",
+  ariaLabel: "Provider filter",
+  onChange: () => renderRequests(),
+});
+const reqSortCtrl = createHSelect($("reqSort"), {
+  options: [
+    { value: "newest", label: "Newest first" },
+    { value: "oldest", label: "Oldest first" },
+    { value: "slowest", label: "Slowest first" },
+    { value: "fastest", label: "Fastest first" },
+    { value: "tokens", label: "Most tokens" },
+    { value: "tokens-asc", label: "Fewest tokens" },
+  ],
+  value: "newest",
+  labelledby: "reqSortLabel",
+  ariaLabel: "Sort",
+  onChange: () => renderRequests(),
+});
+const playModelCtrl = createHSelect($("playModel"), {
+  options: [{ value: "model-router", label: "model-router (auto)" }],
+  value: "model-router",
+  searchable: true,
+  placeholder: "Select a model…",
+  searchLabel: "Search models",
+  labelledby: "playModelLabel",
+  ariaLabel: "Model",
+});
+const playThinkingCtrl = createHSelect($("playThinking"), {
+  options: [
+    { value: "", label: "Off" },
+    { value: "low", label: "Low" },
+    { value: "high", label: "High" },
+    { value: "max", label: "Max" },
+  ],
+  value: "",
+  placeholder: "Off",
+  labelledby: "playThinkingLabel",
+  ariaLabel: "Thinking mode",
+});
+const teBaseCtrl = createHSelect($("teBase"), {
+  options: [
+    { value: "classic", label: "Classic" },
+    { value: "gruvbox", label: "Gruvbox" },
+    { value: "liquid-glass", label: "Liquid Glass" },
+    { value: "material", label: "Material 3" },
+  ],
+  value: "classic",
+  labelledby: "teBaseLabel",
+  ariaLabel: "Base style",
+  onChange: (base) => {
+    editorTokens = basePaletteCopies(base);
+    fillEditorColors(editorTokens[editorMode]);
+  },
+});
+applyAppearance(false);
+if (window.matchMedia) {
+  const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+  if (darkQuery.addEventListener) darkQuery.addEventListener("change", () => {
+    if (mode === "auto") applyAppearance(false);
+    if ($("themeDialog").open) renderThemePicker();
+  });
+}
+show(location.hash.slice(1));
+$("baseUrl").textContent = location.origin + "/v1";
+$("anthropicBase").textContent = location.origin;
+$("mcpUrl").textContent = location.origin + "/mcp";
+$("uiDialogOk").addEventListener("click", () => {
+  const hasInput = !$("uiDialogField").hidden;
+  closeUiDialog(hasInput ? $("uiDialogInput").value : true);
+});
+$("uiDialogCancel").addEventListener("click", () => closeUiDialog(null));
+$("uiDialogClose").addEventListener("click", () => closeUiDialog(null));
+$("uiDialog").addEventListener("cancel", (e) => { e.preventDefault(); closeUiDialog(null); });
+$("uiDialog").addEventListener("click", (e) => { if (e.target === e.currentTarget) closeUiDialog(null); });
+$("uiDialogInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); $("uiDialogOk").click(); }
+});
+loadProviders().then(loadAll);
+setInterval(() => { if (document.visibilityState === "visible") loadAll(); }, 15000);
+if (window.ResizeObserver) new ResizeObserver(() => { if (lastStats) drawDays(lastStats.by_day || []); }).observe($("chartDays"));
+</script>
+</body>
+</html>

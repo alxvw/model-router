@@ -1,0 +1,2871 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/subtle"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"log"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime/debug"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+//go:embed ui.html
+var uiHTML []byte
+
+//go:embed login.html
+var loginHTML []byte
+
+//go:embed favicon.svg
+var faviconSVG []byte
+
+//go:embed LICENSE
+var licenseFile []byte
+
+//go:embed THIRD_PARTY_NOTICES.md
+var thirdPartyNotices []byte
+
+type Config struct {
+	Host                   string
+	Port                   string
+	DataFile               string
+	ProbeInterval          time.Duration
+	ProbeTimeout           time.Duration
+	UpstreamTimeout        time.Duration
+	AdminPassword          string
+	AdminPasswordGenerated bool
+}
+
+func envDuration(name string, def time.Duration) time.Duration {
+	if v := os.Getenv(name); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			return d
+		}
+	}
+	return def
+}
+
+func loadConfig() Config {
+	host := os.Getenv("HOST")
+	if host == "" {
+		host = "0.0.0.0" // all interfaces: reachable at the LAN IP (see displayHost)
+	}
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8471"
+	}
+	dataFile := os.Getenv("DATA_FILE")
+	if dataFile == "" {
+		dir := os.Getenv("DATA_DIR")
+		if dir == "" {
+			dir = "./data"
+		}
+		dataFile = filepath.Join(dir, "data.json")
+	}
+	// Bootstrap admin ("admin" account): stable from env, else generated
+	// fresh on every run and printed to the terminal by main().
+	pw := os.Getenv("ADMIN_PASSWORD")
+	generated := false
+	if pw == "" {
+		if t, err := randomToken("fradm-", 16); err == nil {
+			pw, generated = t, true
+		}
+	}
+	return Config{
+		Host: host, Port: port, DataFile: dataFile,
+		ProbeInterval:          envDuration("PROBE_INTERVAL", 5*time.Minute),
+		ProbeTimeout:           envDuration("PROBE_TIMEOUT", 10*time.Second),
+		UpstreamTimeout:        envDuration("UPSTREAM_TIMEOUT", 120*time.Second),
+		AdminPassword:          pw,
+		AdminPasswordGenerated: generated,
+	}
+}
+
+// lanIP picks the most likely LAN IPv4 so the startup log and the UI can show
+// a reachable address when bound to all interfaces.
+func lanIP() string {
+	type cand struct {
+		ip   string
+		rank int
+	}
+	var cands []cand
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipnet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip := ipnet.IP.To4()
+			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+				continue
+			}
+			rank := 3
+			switch {
+			case strings.HasPrefix(ip.String(), "192.168."):
+				rank = 0
+			case strings.HasPrefix(ip.String(), "10."):
+				rank = 1
+			case ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31:
+				rank = 2
+			}
+			cands = append(cands, cand{ip.String(), rank})
+		}
+	}
+	best := cand{rank: 9}
+	for _, c := range cands {
+		if c.rank < best.rank {
+			best = c
+		}
+	}
+	return best.ip
+}
+
+func displayHost(cfg Config) string {
+	if cfg.Host == "" || cfg.Host == "0.0.0.0" || cfg.Host == "::" {
+		if ip := lanIP(); ip != "" {
+			return ip
+		}
+		return "127.0.0.1"
+	}
+	return cfg.Host
+}
+
+type Server struct {
+	cfg       Config
+	store     *Store
+	probe     *http.Client // GET /models probes: short whole-request timeout
+	chat      *http.Client // non-streaming upstream calls: whole-response timeout
+	stream    *http.Client // streaming: no total timeout, 60s header timeout
+	probeSem  chan struct{}
+	verifySem chan struct{} // bounds concurrent per-key verification runs
+	verifyMu  sync.Mutex
+	verifying map[string]bool
+	verifyGen map[string]uint64 // run generation per key (cancels superseded runs)
+	benchMu   sync.Mutex
+	bench     benchStatus // current/last local speed benchmark job
+}
+
+// benchStatus is the live state of the background speed benchmark job.
+type benchStatus struct {
+	Running         bool   `json:"running"`
+	Total           int    `json:"total"`
+	Done            int    `json:"done"`
+	Failed          int    `json:"failed"`
+	Current         string `json:"current,omitempty"`
+	CurrentProvider string `json:"current_provider,omitempty"`
+}
+
+func newTransport(headerTimeout time.Duration) *http.Transport {
+	return &http.Transport{
+		MaxIdleConns:          256,
+		MaxIdleConnsPerHost:   64,
+		MaxConnsPerHost:       0, // no hard cap: bounded by active key selection
+		IdleConnTimeout:       120 * time.Second,
+		ResponseHeaderTimeout: headerTimeout,
+		ForceAttemptHTTP2:     true, // multiplex concurrent TLS requests where supported
+		DisableCompression:    true, // CPU on Pi > bandwidth saving locally
+	}
+}
+
+func NewServer(cfg Config, store *Store) *Server {
+	return &Server{
+		cfg:       cfg,
+		store:     store,
+		probe:     &http.Client{Timeout: cfg.ProbeTimeout, Transport: newTransport(cfg.ProbeTimeout)},
+		chat:      &http.Client{Timeout: cfg.UpstreamTimeout, Transport: newTransport(cfg.UpstreamTimeout)},
+		stream:    &http.Client{Transport: newTransport(60 * time.Second)},
+		probeSem:  make(chan struct{}, 3),
+		verifySem: make(chan struct{}, 2),
+		verifying: map[string]bool{},
+		verifyGen: map[string]uint64{},
+	}
+}
+
+// ---------- auth ----------
+
+// principal is the authenticated UI user. Bootstrap = the ADMIN_PASSWORD
+// (env or generated-on-run) credential, always role admin.
+type principal struct {
+	ID        string
+	Username  string
+	Role      string // admin|operator
+	Bootstrap bool
+}
+
+func canManageAccounts(p *principal) bool { return p != nil && p.Role == "admin" }
+
+func canWrite(p *principal) bool {
+	return p != nil && (p.Role == "admin" || p.Role == "operator")
+}
+
+// Browser sessions (HTML login page). Non-browser clients (MCP, curl) may
+// keep using HTTP Basic; /v1 uses router keys.
+const (
+	sessionCookie = "mr_session"
+	sessionTTL    = 7 * 24 * time.Hour
+)
+
+// checkCredentials validates a username/password pair and returns the
+// principal, or a user-facing error message. Bootstrap admin: any username
+// with the ADMIN_PASSWORD (legacy behavior); stored accounts use their hash.
+func (s *Server) checkCredentials(user, pass string) (*principal, string) {
+	if s.cfg.AdminPassword != "" && subtle.ConstantTimeCompare([]byte(pass), []byte(s.cfg.AdminPassword)) == 1 {
+		if user == "" {
+			user = "admin"
+		}
+		return &principal{Username: user, Role: "admin", Bootstrap: true}, ""
+	}
+	if acct, found := s.store.AccountByUsername(user); found && acct.Enabled {
+		if salt, err := hex.DecodeString(acct.Salt); err == nil &&
+			verifyPassword(acct.PassHash, salt, acct.Iterations, pass) {
+			return &principal{ID: acct.ID, Username: acct.Username, Role: acct.Role}, ""
+		}
+	}
+	return nil, "Incorrect username or password."
+}
+
+// Sessions are persisted in data.json as SHA-256 hashes of the cookie token,
+// so signing in survives restarts until the 7-day expiry or sign-out.
+func (s *Server) createSession(p *principal) string {
+	tok, err := randomToken("", 32)
+	if err != nil {
+		return ""
+	}
+	s.store.AddSession(hashKey(tok), p, time.Now().Add(sessionTTL).Unix())
+	return tok
+}
+
+func (s *Server) sessionPrincipal(r *http.Request) *principal {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil || c.Value == "" {
+		return nil
+	}
+	sess, ok := s.store.SessionByHash(hashKey(c.Value), time.Now().Unix())
+	if !ok {
+		return nil
+	}
+	if sess.Bootstrap {
+		return &principal{ID: sess.ID, Username: sess.Username, Role: "admin", Bootstrap: true}
+	}
+	// Stored accounts are revalidated on every use so disable, delete and role
+	// changes apply to existing sessions immediately.
+	acct, found := s.store.AccountByID(sess.ID)
+	if !found || !acct.Enabled {
+		s.store.DeleteSessionByHash(sess.TokenHash)
+		return nil
+	}
+	return &principal{ID: acct.ID, Username: acct.Username, Role: acct.Role}
+}
+
+func (s *Server) destroySession(r *http.Request) {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil || c.Value == "" {
+		return
+	}
+	s.store.DeleteSessionByHash(hashKey(c.Value))
+}
+
+// uiPrincipal is for browser HTML routes (/ and /login). It trusts only the
+// session cookie, never a cached HTTP Basic header: a browser that remembered
+// Basic credentials from a previous session would otherwise bypass the login
+// page and bounce straight back into the app after signing out.
+func (s *Server) uiPrincipal(r *http.Request) *principal {
+	if s.cfg.AdminPassword == "" {
+		return &principal{Username: "admin", Role: "admin", Bootstrap: true}
+	}
+	return s.sessionPrincipal(r)
+}
+
+// principalFromRequest resolves the UI user from HTTP Basic (API/MCP clients)
+// or the session cookie (browser). nil means unauthenticated.
+func (s *Server) principalFromRequest(r *http.Request) *principal {
+	// shortcut: fully open only when constructed without a bootstrap secret
+	// (tests/embedders). loadConfig() always sets one (env or generated-on-run),
+	// so production never reaches this branch.
+	if s.cfg.AdminPassword == "" {
+		return &principal{Username: "admin", Role: "admin", Bootstrap: true}
+	}
+	if user, pass, ok := r.BasicAuth(); ok && pass != "" {
+		if p, fail := s.checkCredentials(user, pass); fail == "" {
+			return p
+		}
+		return nil
+	}
+	return s.sessionPrincipal(r)
+}
+
+// ---------- HTTP helpers ----------
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		writeErr(w, 500, "internal error", "server_error")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(b)
+}
+
+// writeErr is the OpenAI-shaped error used for /v1 and /api/*.
+func writeErr(w http.ResponseWriter, status int, msg, code string) {
+	writeJSON(w, status, map[string]any{
+		"error": map[string]any{"message": msg, "type": "error", "code": code},
+	})
+}
+
+func anthropicErrType(status int) string {
+	switch status {
+	case 400, 422:
+		return "invalid_request_error"
+	case 401:
+		return "authentication_error"
+	case 402:
+		return "billing_error"
+	case 403:
+		return "permission_error"
+	case 404:
+		return "not_found_error"
+	case 413:
+		return "request_too_large"
+	case 429:
+		return "rate_limit_error"
+	case 503, 529:
+		return "overloaded_error"
+	}
+	if status >= 500 {
+		return "api_error"
+	}
+	return "api_error"
+}
+
+// writeAnthropicErr is the Anthropic-shaped error used for /v1/messages.
+func writeAnthropicErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{
+		"type":  "error",
+		"error": map[string]any{"type": anthropicErrType(status), "message": msg},
+	})
+}
+
+// writeSystemOneErr is the SystemOne-shaped error used for /v1/systemone.
+func writeSystemOneErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{
+		"error": map[string]any{"message": msg, "code": status},
+	})
+}
+
+type errFormat int
+
+const (
+	fmtOpenAI errFormat = iota
+	fmtAnthropic
+	fmtSystemOne
+)
+
+func writeFmtErr(w http.ResponseWriter, f errFormat, status int, msg, code string) {
+	switch f {
+	case fmtAnthropic:
+		writeAnthropicErr(w, status, msg)
+	case fmtSystemOne:
+		writeSystemOneErr(w, status, msg)
+	default:
+		writeErr(w, status, msg, code)
+	}
+}
+
+func bearerToken(r *http.Request) string {
+	if h := strings.TrimSpace(r.Header.Get("Authorization")); h != "" {
+		if scheme, tok, ok := strings.Cut(h, " "); ok && strings.EqualFold(scheme, "Bearer") {
+			return strings.TrimSpace(tok)
+		}
+	}
+	if h := r.Header.Get("x-api-key"); h != "" {
+		return strings.TrimSpace(h)
+	}
+	return ""
+}
+
+// authenticateFmt resolves the router key for /v1 calls. While no router key
+// exists the API is open (local mode) and nil is returned. Failures use the
+// error shape of the calling API format.
+func (s *Server) authenticateFmt(w http.ResponseWriter, r *http.Request, f errFormat) (*RouterKey, bool) {
+	if s.store.routerCount() == 0 {
+		return nil, true
+	}
+	tok := bearerToken(r)
+	if tok == "" {
+		writeFmtErr(w, f, 401, "missing API key: create a router key in the web UI and send Authorization: Bearer <key> (or x-api-key)", "invalid_api_key")
+		return nil, false
+	}
+	rk, found := s.store.routerByHash(hashKey(tok))
+	if !found {
+		writeFmtErr(w, f, 401, "invalid API key", "invalid_api_key")
+		return nil, false
+	}
+	if !rk.Enabled {
+		writeFmtErr(w, f, 403, "router key disabled", "invalid_api_key")
+		return nil, false
+	}
+	if exceeded, msg := routerLimitExceeded(rk, time.Now().Unix()); exceeded {
+		writeFmtErr(w, f, 429, msg, "rate_limit_exceeded")
+		return nil, false
+	}
+	return rk, true
+}
+
+func decodeBody(r *http.Request, v any) error {
+	defer r.Body.Close()
+	return json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(v)
+}
+
+func validBaseURL(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+// rateLimitWaitSec extracts how long an upstream wants us to wait after a
+// rate-limit response: the Retry-After header, or a body hint such as
+// "You can send your next request in 57 min 4 s." (many gateways omit the
+// header). Returns 0 when no hint is present.
+func rateLimitWaitSec(h http.Header, body string) int64 {
+	if d := parseRetryAfterDuration(h); d > 0 {
+		return int64(math.Ceil(d.Seconds()))
+	}
+	if d := parseRetryHint(body); d > 0 {
+		return int64(math.Ceil(d.Seconds()))
+	}
+	return 0
+}
+
+// retryHint reports whether an upstream error body asks the caller to retry
+// later (e.g. "every provider is rate limiting this model. please retry").
+// Such responses describe a busy model behind a gateway — not a missing model
+// and not a key-level rate limit: the model is recorded ok but pinned to the
+// slowest throughput so other providers of that model are preferred.
+func retryHint(body string) bool {
+	lb := strings.ToLower(body)
+	return strings.Contains(lb, "retry") || strings.Contains(lb, "try again")
+}
+
+// retryHintApplies keeps auth (401) and billing (402) errors authoritative even
+// if their text happens to mention retrying; everything else with a retry hint
+// is treated as a soft, model-level "busy, try again later" response.
+func retryHintApplies(status int, body string) bool {
+	if status == 0 || status == 200 || status == 401 || status == 402 {
+		return false
+	}
+	return retryHint(body)
+}
+
+// ---------- Probing ----------
+
+func (s *Server) probeOne(id string) {
+	s.probeSem <- struct{}{}
+	defer func() { <-s.probeSem }()
+	snap, ok := s.store.upstreamByID(id)
+	if !ok || !snap.Enabled {
+		return
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.ProbeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, snap.BaseURL+"/models", nil)
+	if err != nil {
+		s.store.RecordProbe(id, nil, 0, "error", 0, err.Error())
+		return
+	}
+	if snap.Secret != "" {
+		req.Header.Set("Authorization", "Bearer "+snap.Secret)
+	}
+	resp, err := s.probe.Do(req)
+	latency := time.Since(start).Milliseconds()
+	if err != nil {
+		s.store.RecordProbe(id, nil, latency, "error", 0, err.Error())
+		return
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode != 200 {
+		st, cd, _ := classify(resp.StatusCode, string(body), rateLimitWaitSec(resp.Header, string(body)))
+		s.store.RecordProbe(id, nil, latency, st, cd, fmt.Sprintf("GET /models -> %d %s", resp.StatusCode, truncate(string(body), 120)))
+		return
+	}
+	var parsed struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		s.store.RecordProbe(id, nil, latency, "error", 0, "bad /models response")
+		return
+	}
+	models := make([]string, 0, len(parsed.Data))
+	seen := map[string]bool{}
+	for _, m := range parsed.Data {
+		if m.ID != "" && !seen[m.ID] {
+			seen[m.ID] = true
+			models = append(models, m.ID)
+		}
+	}
+	s.store.RecordProbe(id, models, latency, "", 0, "")
+}
+
+// probeAll probes every enabled key. skipPaused (automatic periodic passes)
+// skips keys that are cooling down from a rate limit or upstream error so a
+// paused key is not hammered; manual Probe actions pass false to force a check.
+func (s *Server) probeAll(skipPaused bool) {
+	var wg sync.WaitGroup
+	now := time.Now().Unix()
+	for _, k := range s.store.UpstreamList() {
+		if !k.Enabled {
+			continue
+		}
+		// Automatic passes only refresh healthy keys; unavailable keys are
+		// probed on their dedicated backoff schedule (probeDueUnavailable).
+		if skipPaused && (k.CooldownUntil > now || k.DownSince > 0) {
+			continue
+		}
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			s.probeOne(id)
+		}(k.ID)
+	}
+	wg.Wait()
+}
+
+// probeDueUnavailable probes enabled keys whose backoff NextProbe time is due.
+// Successful probes clear DownSince/NextProbe so the schedule stops; failures
+// advance NextProbe according to nextUnavailableProbe.
+func (s *Server) probeDueUnavailable() {
+	now := time.Now().Unix()
+	claim := now + int64(s.cfg.ProbeTimeout.Seconds()) + 5
+	for _, k := range s.store.UpstreamList() {
+		if !k.Enabled || k.DownSince == 0 {
+			continue
+		}
+		if k.NextProbe > 0 && k.NextProbe > now {
+			continue
+		}
+		s.store.DeferProbe(k.ID, claim)
+		go s.probeOne(k.ID)
+	}
+}
+
+// resumeUnverified runs verification for enabled keys that still have probed
+// models without a current resolution (recent ok or unavailable) — e.g. runs
+// paused by a rate limit, interrupted by an app restart, or hit by transient
+// errors. startVerify defers while the key is cooling down.
+func (s *Server) resumeUnverified() {
+	now := time.Now().Unix()
+	for _, k := range s.store.UpstreamList() {
+		if !k.Enabled || len(k.Models) == 0 || k.Status == "invalid" || k.SkipVerifyUntil > now {
+			continue
+		}
+		resolved := s.store.resolvedModels(k.ID, now)
+		for _, raw := range k.Models {
+			if !resolved[raw] {
+				s.startVerify(k.ID)
+				break
+			}
+		}
+	}
+}
+
+// ---------- per-model access verification ----------
+
+func (s *Server) verifyingKey(id string) bool {
+	s.verifyMu.Lock()
+	defer s.verifyMu.Unlock()
+	return s.verifying[id]
+}
+
+// probeAndVerify probes a key and then automatically verifies its models, so
+// a newly added (or re-enabled) key's working models become exposed/routed
+// without a manual Verify step. Disabled keys and keys whose probe found no
+// models are skipped.
+func (s *Server) probeAndVerify(id string) {
+	s.probeOne(id)
+	snap, ok := s.store.upstreamByID(id)
+	if !ok || !snap.Enabled {
+		return
+	}
+	for _, k := range s.store.UpstreamList() {
+		if k.ID == id && len(k.Models) > 0 {
+			s.startVerify(id)
+			return
+		}
+	}
+}
+
+// verifySleep is the verification pacing hook (tests override it to no-op).
+var verifySleep = func(d time.Duration) {
+	if d > 0 {
+		time.Sleep(d)
+	}
+}
+
+// verifyAfter schedules a deferred verification resume (tests override to capture).
+var verifyAfter = func(d time.Duration, f func()) {
+	time.AfterFunc(d, f)
+}
+
+const (
+	verifyPace            = 200 * time.Millisecond // pause between per-model probes of one key
+	verifyResumeMaxWait   = 15 * time.Minute       // longest inline pause inside a running pass
+	verifyDeferMaxWait    = 3 * time.Hour          // longest rate-limit wait worth auto-scheduling a resume
+	verifyMaxPausesPerRun = 3                      // short inline pauses before ending a run
+)
+
+// startVerify launches a background per-model access check for one key.
+// Returns false when that key is already being verified. Concurrency is
+// bounded by verifySem: upstream gateways rate-limit bursts of model probes,
+// so verifying dozens of keys at once makes every run fail with 429s.
+func (s *Server) startVerify(id string) bool {
+	s.verifyMu.Lock()
+	if s.verifying[id] {
+		s.verifyMu.Unlock()
+		return false
+	}
+	s.verifying[id] = true
+	gen := s.verifyGen[id] + 1
+	s.verifyGen[id] = gen
+	s.verifyMu.Unlock()
+	// Already-resolved models (recent ok / unavailable) are skipped; unresolved
+	// ones (new models, errors, stale, paused runs) are checked.
+	handled := s.store.resolvedModels(id, time.Now().Unix())
+	go s.verifyKeyModels(id, gen, handled, false)
+	return true
+}
+
+// restartVerify cancels any current/paused run for the key and starts a fresh
+// one (manual "Verify models": re-checks every model).
+func (s *Server) restartVerify(id string) {
+	s.verifyMu.Lock()
+	s.verifying[id] = true
+	gen := s.verifyGen[id] + 1
+	s.verifyGen[id] = gen
+	s.verifyMu.Unlock()
+	go s.verifyKeyModels(id, gen, map[string]bool{}, false)
+}
+
+// stillVerifying: verifying flag set AND this is the current run generation.
+// verifyGen entries are never deleted, so generations stay monotonic and a
+// stale deferred timer can never be confused with a newer run.
+func (s *Server) stillVerifying(id string, gen uint64) bool {
+	s.verifyMu.Lock()
+	defer s.verifyMu.Unlock()
+	return s.verifying[id] && s.verifyGen[id] == gen
+}
+
+func (s *Server) clearVerifying(id string, gen uint64) {
+	s.verifyMu.Lock()
+	if s.verifyGen[id] == gen { // a newer run superseded this one
+		delete(s.verifying, id)
+	}
+	s.verifyMu.Unlock()
+}
+
+// orderVerifyModels puts :free models first so the cheapest checks run before
+// any rate limit can interrupt a long catalog.
+func orderVerifyModels(models []string) []string {
+	ordered := make([]string, 0, len(models))
+	for _, m := range models {
+		if strings.HasSuffix(m, ":free") {
+			ordered = append(ordered, m)
+		}
+	}
+	for _, m := range models {
+		if !strings.HasSuffix(m, ":free") {
+			ordered = append(ordered, m)
+		}
+	}
+	return ordered
+}
+
+// verifyKeyModels tests every probed model of one key in cheap-first order.
+// Rate limits (429) are transient: the rate-limited model is NOT recorded as
+// unavailable/error; the run releases verifySem and pauses for Retry-After.
+// Short waits resume inline (up to verifyMaxPausesPerRun); hourly-style waits
+// (e.g. "next request in 57 min") schedule a deferred resume and keep the
+// verifying flag set without holding a worker slot. An invalid key (401) ends
+// the run. Already-handled models are skipped on resume.
+func (s *Server) verifyKeyModels(id string, gen uint64, handled map[string]bool, resuming bool) {
+	scheduled := false // a deferred resume keeps the verifying flag set
+	defer func() {
+		if !scheduled {
+			s.clearVerifying(id, gen)
+		}
+	}()
+	if handled == nil {
+		handled = map[string]bool{}
+	}
+	pauses := 0
+	for {
+		snap, ok := s.store.upstreamByID(id)
+		if !ok || !snap.Enabled || !s.stillVerifying(id, gen) {
+			return
+		}
+		// A paused key (cooling down from a rate limit / error elsewhere) is
+		// not probed now: wait until its cooldown ends, then resume. Skipped
+		// once this run is resuming (its wait already elapsed).
+		if !resuming && snap.CooldownUntil > time.Now().Unix() {
+			wait := time.Until(time.Unix(snap.CooldownUntil, 0))
+			if wait > 0 && wait <= verifyDeferMaxWait {
+				scheduled = true
+				verifyAfter(wait, func() {
+					if s.stillVerifying(id, gen) {
+						go s.verifyKeyModels(id, gen, handled, true)
+					}
+				})
+			}
+			return
+		}
+		resuming = true
+		models := orderVerifyModels(snap.Models)
+		s.verifySem <- struct{}{}
+		var wait time.Duration
+		rateLimited, aborted := false, false
+		for i, raw := range models {
+			if handled[raw] {
+				continue
+			}
+			if !s.stillVerifying(id, gen) {
+				break
+			}
+			snap, ok = s.store.upstreamByID(id)
+			if !ok || !snap.Enabled {
+				break
+			}
+			if i > 0 {
+				verifySleep(verifyPace)
+			}
+			status, errMsg, waitNext := s.testModelAccess(snap, raw)
+			if status == "rate_limited" {
+				// Leave this model (and the rest) for the resume pass and
+				// pause the key for routing too, for the same duration.
+				wait, rateLimited = waitNext, true
+				s.store.NoteRateLimit(id, int64(math.Ceil(waitNext.Seconds())), errMsg)
+				break
+			}
+			handled[raw] = true
+			switch status {
+			case "ok":
+				s.store.RecordModelCheck(id, raw, "ok", "")
+				s.store.NoteVerifyOK(id) // clear any rate-limit pause
+			case "unavailable":
+				s.store.RecordModelCheck(id, raw, "unavailable", errMsg)
+			case "retry_slow": // busy upstream ("please retry"): ok, but slowest ranking
+				s.store.RecordModelRetry(id, raw)
+			case "abort": // 401 invalid key: stop; the next probe refreshes status
+				aborted = true
+			default: // "error": transient/upstream error for this model only
+				s.store.RecordModelCheck(id, raw, "error", errMsg)
+			}
+			if aborted {
+				break
+			}
+		}
+		<-s.verifySem
+		if aborted || !rateLimited || !s.stillVerifying(id, gen) {
+			return // pass complete, key invalid, or superseded
+		}
+		if wait <= 0 {
+			wait = time.Second
+		}
+		if wait > verifyResumeMaxWait {
+			// Hourly-style limit: don't hold a worker slot sleeping. Schedule
+			// an automatic resume; beyond the cap end the run (manual Verify
+			// or re-enabling the key restarts it).
+			if wait <= verifyDeferMaxWait {
+				scheduled = true
+				verifyAfter(wait, func() {
+					if s.stillVerifying(id, gen) {
+						go s.verifyKeyModels(id, gen, handled, true)
+					}
+				})
+			}
+			return
+		}
+		pauses++
+		if pauses > verifyMaxPausesPerRun {
+			return
+		}
+		verifySleep(wait)
+	}
+}
+
+// testModelAccess sends the smallest possible chat request (one user message,
+// max_tokens 1) to learn whether this key may use this model. Returns
+// (status, error, retryAfter) where status is:
+//
+//	"ok"           — 200, the key may use this model
+//	"unavailable"  — per-model 4xx rejection (plan/trial/credits/unknown model)
+//	"rate_limited" — 429; transient, resume after retryAfter
+//	"abort"        — 401 invalid key
+//	"error"        — network/5xx/other
+func (s *Server) testModelAccess(snap UpstreamSnap, rawModel string) (string, string, time.Duration) {
+	payload, _ := json.Marshal(map[string]any{
+		"model":      rawModel,
+		"messages":   []map[string]any{{"role": "user", "content": "a"}},
+		"max_tokens": 1,
+		"stream":     false,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, snap.BaseURL+"/chat/completions", bytes.NewReader(payload))
+	if err != nil {
+		return "error", truncate(err.Error(), 200), 0
+	}
+	if snap.Secret != "" {
+		req.Header.Set("Authorization", "Bearer "+snap.Secret)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.chat.Do(req)
+	if err != nil {
+		return "error", truncate(err.Error(), 200), 0
+	}
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+	resp.Body.Close()
+	if retryHintApplies(resp.StatusCode, string(b)) {
+		// "…please retry": model exists, just busy upstream — mark ok + slowest.
+		return "retry_slow", truncate(extractErrorMessage(b), 160), 0
+	}
+	switch resp.StatusCode {
+	case 200:
+		return "ok", "", 0
+	case 401:
+		return "abort", "invalid key: " + truncate(extractErrorMessage(b), 160), 0
+	case 400, 402, 403, 404, 422:
+		// Per-model rejections (plan/trial/credits for this model, unknown
+		// model): keep going so the rest of the catalog is still checked.
+		return "unavailable", truncate(extractErrorMessage(b), 200), 0
+	case 429:
+		wait := time.Duration(rateLimitWaitSec(resp.Header, string(b))) * time.Second
+		if wait <= 0 {
+			wait = 30 * time.Second
+		}
+		return "rate_limited", truncate(extractErrorMessage(b), 160), wait
+	default:
+		return "error", fmt.Sprintf("%d %s", resp.StatusCode, truncate(extractErrorMessage(b), 160)), 0
+	}
+}
+
+const (
+	// One tiny identical prompt for every model/provider key: ~35-50 completion tokens.
+	benchPrompt    = "Count from 1 to 20, separated by spaces. Reply with only the numbers."
+	benchMaxTokens = 48
+)
+
+type benchTask struct {
+	Canonical string
+	Attempts  []Attempt // keys for one provider, tried in order until one succeeds
+}
+
+func (s *Server) benchmarkStatus() benchStatus {
+	s.benchMu.Lock()
+	defer s.benchMu.Unlock()
+	return s.bench
+}
+
+// startBenchmark launches the background local speed benchmark job. Only one
+// job runs at a time; returns false if a benchmark is already in progress.
+func (s *Server) startBenchmark(tasks []benchTask) bool {
+	s.benchMu.Lock()
+	if s.bench.Running {
+		s.benchMu.Unlock()
+		return false
+	}
+	s.bench = benchStatus{Running: true, Total: len(tasks)}
+	s.benchMu.Unlock()
+	go s.runBenchmark(tasks)
+	return true
+}
+
+func (s *Server) runBenchmark(tasks []benchTask) {
+	sem := make(chan struct{}, 2)
+	var wg sync.WaitGroup
+	for _, t := range tasks {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(t benchTask) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			provName := s.store.ProviderOf(t.Attempts[0].Snap.Provider).Label
+			s.benchMu.Lock()
+			s.bench.Current = t.Canonical
+			s.bench.CurrentProvider = provName
+			s.benchMu.Unlock()
+			_, _, _, err := s.benchmarkProviderAttempt(t.Attempts)
+			s.benchMu.Lock()
+			s.bench.Done++
+			if err != nil {
+				s.bench.Failed++
+			}
+			s.benchMu.Unlock()
+		}(t)
+	}
+	wg.Wait()
+	s.benchMu.Lock()
+	s.bench.Running = false
+	s.bench.Current = ""
+	s.bench.CurrentProvider = ""
+	s.benchMu.Unlock()
+	_ = s.store.Flush()
+}
+
+// rawContentLen counts text bytes in a streamed delta content field (string,
+// null, or array/other shape).
+func rawContentLen(raw json.RawMessage) int {
+	trim := strings.TrimSpace(string(raw))
+	if trim == "" || trim == "null" {
+		return 0
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return len(s)
+	}
+	return len(trim)
+}
+
+// benchmarkProviderAttempt benchmarks one provider, trying its keys in
+// preference order until one succeeds.
+func (s *Server) benchmarkProviderAttempt(attempts []Attempt) (int64, float64, int64, error) {
+	if len(attempts) == 0 {
+		return 0, 0, 0, errors.New("no provider key available for benchmark")
+	}
+	var lastErr error
+	for _, a := range attempts {
+		verifySleep(verifyPace)
+		ttft, tps, comp, err := s.benchmarkAttempt(a)
+		if err == nil {
+			return ttft, tps, comp, nil
+		}
+		lastErr = err
+	}
+	return 0, 0, 0, lastErr
+}
+
+// benchmarkAttempt runs one short streaming chat completion on one key and
+// records provider-level TTFT/Tok/s.
+func (s *Server) benchmarkAttempt(a Attempt) (int64, float64, int64, error) {
+	payload, _ := json.Marshal(map[string]any{
+		"model":       a.RawModel,
+		"messages":    []map[string]any{{"role": "user", "content": benchPrompt}},
+		"max_tokens":  benchMaxTokens,
+		"stream":      true,
+		"temperature": 0,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.UpstreamTimeout)
+	defer cancel()
+	start := time.Now()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.Snap.BaseURL+"/chat/completions", bytes.NewReader(payload))
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if a.Snap.Secret != "" {
+		req.Header.Set("Authorization", "Bearer "+a.Snap.Secret)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := s.stream.Do(req)
+	if err != nil {
+		s.store.RecordAttempt(a.Snap.ID, false, "error", 0, time.Since(start).Milliseconds(), 0, err.Error())
+		return 0, 0, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		body := string(b)
+		errMsg := truncate(extractErrorMessage(b), 160)
+		if errMsg == "" {
+			errMsg = fmt.Sprintf("upstream %d", resp.StatusCode)
+		}
+		if retryHintApplies(resp.StatusCode, body) {
+			s.store.RecordModelRetry(a.Snap.ID, a.RawModel)
+			return 0, 0, 0, fmt.Errorf("model busy: %s", errMsg)
+		}
+		if modelScopedFailure(resp.StatusCode, body) {
+			s.store.RecordModelCheck(a.Snap.ID, a.RawModel, "unavailable", truncate(extractErrorMessage(b), 200))
+			return 0, 0, 0, fmt.Errorf("unavailable: %s", errMsg)
+		}
+		st, cd, _ := classify(resp.StatusCode, body, rateLimitWaitSec(resp.Header, body))
+		s.store.RecordAttempt(a.Snap.ID, false, st, cd, time.Since(start).Milliseconds(), 0, errMsg)
+		return 0, 0, 0, fmt.Errorf("upstream %d: %s", resp.StatusCode, errMsg)
+	}
+
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
+	var firstAt, lastAt time.Time
+	var contentChars int64
+	var u usage
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		var chunk struct {
+			Usage   *usage `json:"usage"`
+			Choices []struct {
+				Delta struct {
+					Content          json.RawMessage `json:"content"`
+					ReasoningContent string          `json:"reasoning_content"`
+					Reasoning        string          `json:"reasoning"`
+				} `json:"delta"`
+				Text string `json:"text"`
+			} `json:"choices"`
+		}
+		if json.Unmarshal([]byte(data), &chunk) != nil {
+			continue
+		}
+		if chunk.Usage != nil && (chunk.Usage.CompletionTokens > 0 || chunk.Usage.TotalTokens > 0) {
+			u = *chunk.Usage
+		}
+		for _, ch := range chunk.Choices {
+			n := rawContentLen(ch.Delta.Content) + len(ch.Delta.ReasoningContent) + len(ch.Delta.Reasoning) + len(ch.Text)
+			if n > 0 {
+				now := time.Now()
+				if firstAt.IsZero() {
+					firstAt = now
+				}
+				lastAt = now
+				contentChars += int64(n)
+			}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		s.store.RecordAttempt(a.Snap.ID, false, "error", 0, time.Since(start).Milliseconds(), 0, err.Error())
+		return 0, 0, 0, err
+	}
+	if firstAt.IsZero() {
+		return 0, 0, 0, fmt.Errorf("stream ended without tokens")
+	}
+	compTokens := u.CompletionTokens
+	if compTokens <= 0 {
+		compTokens = (contentChars + 3) / 4
+	}
+	if compTokens < 1 {
+		compTokens = 1
+	}
+	genMS := lastAt.Sub(firstAt).Milliseconds()
+	if genMS < 1 { // single-chunk/buffered stream: fall back to total duration
+		genMS = time.Since(start).Milliseconds()
+		if genMS < 1 {
+			genMS = 1
+		}
+	}
+	tps := float64(compTokens) * 1000 / float64(genMS)
+	if math.IsNaN(tps) || math.IsInf(tps, 0) {
+		return 0, 0, 0, fmt.Errorf("invalid throughput measurement")
+	}
+	ttftMS := firstAt.Sub(start).Milliseconds()
+	if ttftMS < 0 {
+		ttftMS = 0
+	}
+	totalMS := time.Since(start).Milliseconds()
+	totalTokens := u.TotalTokens
+	if totalTokens == 0 {
+		totalTokens = compTokens + estimateTokensFromText(benchPrompt)
+	}
+	s.store.RecordAttempt(a.Snap.ID, true, "", 0, totalMS, totalTokens, "")
+	s.store.RecordModelCheck(a.Snap.ID, a.RawModel, "ok", "")
+	s.store.RecordBenchmark(a.Snap.ID, a.RawModel, ttftMS, tps)
+	return ttftMS, tps, compTokens, nil
+}
+
+// parseRetryAfterDuration reads a Retry-After header as seconds or HTTP date.
+func parseRetryAfterDuration(h http.Header) time.Duration {
+	v := strings.TrimSpace(h.Get("Retry-After"))
+	if v == "" {
+		return 0
+	}
+	if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+		return time.Duration(n) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+// parseRetryHint extracts "in N s" / "in N min M s" / "in N min" from a 429 body
+// (e.g. "Rate limit reached. You can send your next request in 26 s.").
+func parseRetryHint(body string) time.Duration {
+	lb := strings.ToLower(body)
+	i := strings.Index(lb, " in ")
+	if i < 0 {
+		return 0
+	}
+	rest := lb[i+4:]
+	if end := strings.IndexAny(rest, ".\"\n,;"); end >= 0 {
+		rest = rest[:end]
+	}
+	fields := strings.Fields(rest)
+	var total time.Duration
+	found := false
+	for j := 0; j+1 < len(fields); j++ {
+		n, err := strconv.Atoi(fields[j])
+		if err != nil {
+			continue
+		}
+		unit := strings.Trim(fields[j+1], ".,;")
+		switch {
+		case unit == "s" || strings.HasPrefix(unit, "sec"):
+			total += time.Duration(n) * time.Second
+			found = true
+		case unit == "m" || strings.HasPrefix(unit, "min"):
+			total += time.Duration(n) * time.Minute
+			found = true
+		case unit == "h" || strings.HasPrefix(unit, "hour"):
+			total += time.Duration(n) * time.Hour
+			found = true
+		}
+	}
+	if !found {
+		return 0
+	}
+	return total
+}
+
+// modelScopedFailure reports whether an upstream 4xx looks like a rejection of
+// this specific model on this key (plan/trial/entitlement/unknown model)
+// rather than a broken key or a bad client request.
+func modelScopedFailure(status int, body string) bool {
+	if status != 400 && status != 402 && status != 403 && status != 404 {
+		return false
+	}
+	lb := strings.ToLower(body)
+	planWord := false
+	for _, k := range []string{"plan", "tier", "trial", "subscription", "entitle", "not included", "not allowed", "not permitted", "permission"} {
+		if strings.Contains(lb, k) {
+			planWord = true
+			break
+		}
+	}
+	if !strings.Contains(lb, "model") {
+		return planWord
+	}
+	if planWord {
+		return true
+	}
+	for _, k := range []string{"not found", "does not exist", "not available", "unsupported", "unknown", "invalid model", "no such model", "not enabled", "access"} {
+		if strings.Contains(lb, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------- Internal UI API ----------
+
+type upstreamJSON struct {
+	ID             string `json:"id"`
+	Label          string `json:"label"`
+	Provider       string `json:"provider"`
+	ProviderName   string `json:"provider_name"`
+	Masked         string `json:"masked_key"`
+	BaseURL        string `json:"base_url"`
+	CustomBase     string `json:"custom_base_url,omitempty"`
+	Enabled        bool   `json:"enabled"`
+	Status         string `json:"status"`
+	Available      bool   `json:"available"`
+	LastError      string `json:"last_error,omitempty"`
+	LatencyMS      int64  `json:"latency_ms"`
+	LastChecked    int64  `json:"last_checked"`
+	CooldownUntil  int64  `json:"cooldown_until"`
+	TokenLimit     int64  `json:"token_limit"`
+	RequestLimit   int64  `json:"request_limit"`
+	TokensUsed     int64  `json:"tokens_used"`
+	RequestsUsed   int64  `json:"requests_used"`
+	ModelsCount    int    `json:"models_count"`
+	ModelsVerified int    `json:"models_verified"`
+	ModelsBlocked  int    `json:"models_blocked"`
+	Verifying      bool   `json:"verifying"`
+	Failures       int    `json:"failures"`
+}
+
+func (s *Server) toUpstreamJSON(k *UpstreamKey, now int64) upstreamJSON {
+	p := s.store.ProviderOf(k.Provider)
+	base := strings.TrimSpace(k.BaseURL)
+	if base == "" {
+		base = p.BaseURL
+	}
+	verified, blocked := 0, 0
+	for _, raw := range k.Models {
+		switch k.ModelChecks[raw].Status {
+		case "ok":
+			if recentOKCheck(k, raw, now) {
+				verified++
+			}
+		case "unavailable":
+			blocked++
+		}
+	}
+	masked := "••••" + k.Last4
+	if k.Last4 == "" {
+		masked = "no API key"
+	}
+	return upstreamJSON{
+		ID: k.ID, Label: k.Label, Provider: k.Provider, ProviderName: p.Label,
+		Masked: masked, BaseURL: strings.TrimSuffix(strings.TrimSpace(base), "/"), CustomBase: k.BaseURL,
+		Enabled: k.Enabled, Status: effectiveStatus(k), Available: keyAvailable(k, now),
+		LastError: k.LastError, LatencyMS: k.LatencyMS, LastChecked: k.LastChecked,
+		CooldownUntil: k.CooldownUntil, TokenLimit: k.TokenLimit, RequestLimit: k.RequestLimit,
+		TokensUsed: k.TokensUsed, RequestsUsed: k.RequestsUsed,
+		ModelsCount: len(k.Models), ModelsVerified: verified, ModelsBlocked: blocked,
+		Verifying: s.verifyingKey(k.ID), Failures: k.Failures,
+	}
+}
+
+type routerJSON struct {
+	ID           string `json:"id"`
+	Label        string `json:"label"`
+	KeyPrefix    string `json:"key_prefix"`
+	Enabled      bool   `json:"enabled"`
+	TokenLimit   int64  `json:"token_limit"`
+	RequestLimit int64  `json:"request_limit"`
+	ExpiresAt    int64  `json:"expires_at"`
+	TokensUsed   int64  `json:"tokens_used"`
+	RequestsUsed int64  `json:"requests_used"`
+	CreatedAt    int64  `json:"created_at"`
+	Expired      bool   `json:"expired"`
+}
+
+func toRouterJSON(k *RouterKey, now int64) routerJSON {
+	return routerJSON{
+		ID: k.ID, Label: k.Label, KeyPrefix: k.KeyPrefix, Enabled: k.Enabled,
+		TokenLimit: k.TokenLimit, RequestLimit: k.RequestLimit, ExpiresAt: k.ExpiresAt,
+		TokensUsed: k.TokensUsed, RequestsUsed: k.RequestsUsed, CreatedAt: k.CreatedAt,
+		Expired: k.ExpiresAt > 0 && now > k.ExpiresAt,
+	}
+}
+
+type accountJSON struct {
+	ID        string `json:"id"`
+	Username  string `json:"username"`
+	Role      string `json:"role"`
+	Enabled   bool   `json:"enabled"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+func toAccountJSON(a *Account) accountJSON {
+	return accountJSON{ID: a.ID, Username: a.Username, Role: a.Role, Enabled: a.Enabled, CreatedAt: a.CreatedAt}
+}
+
+func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, p *principal) {
+	now := time.Now().Unix()
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/") // api, ...
+	isAccounts := strings.HasPrefix(r.URL.Path, "/api/accounts")
+	if isAccounts && !canManageAccounts(p) {
+		writeErr(w, 403, "admin account required", "forbidden")
+		return
+	}
+	if r.Method != http.MethodGet && !isAccounts && !canWrite(p) {
+		writeErr(w, 403, "operator or admin role required", "forbidden")
+		return
+	}
+
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/api/me":
+		writeJSON(w, 200, map[string]any{"username": p.Username, "role": p.Role, "bootstrap": p.Bootstrap})
+	case r.Method == http.MethodGet && r.URL.Path == "/api/accounts":
+		out := []accountJSON{}
+		for _, a := range s.store.AccountsList() {
+			out = append(out, toAccountJSON(a))
+		}
+		writeJSON(w, 200, out)
+	case r.Method == http.MethodPost && r.URL.Path == "/api/accounts":
+		var in struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+			Role     string `json:"role"`
+		}
+		if err := decodeBody(r, &in); err != nil {
+			writeErr(w, 400, "bad JSON", "invalid_request")
+			return
+		}
+		acct, err := s.store.AddAccount(in.Username, in.Password, in.Role)
+		if err != nil {
+			writeErr(w, 400, err.Error(), "invalid_request")
+			return
+		}
+		_ = s.store.Flush()
+		writeJSON(w, 201, toAccountJSON(acct))
+	case r.Method == http.MethodDelete && len(parts) == 3 && parts[1] == "accounts":
+		s.store.DeleteAccount(parts[2])
+		_ = s.store.Flush()
+		writeJSON(w, 200, map[string]any{"deleted": true})
+	case len(parts) == 4 && parts[1] == "accounts":
+		id, action := parts[2], parts[3]
+		switch {
+		case r.Method == http.MethodPost && action == "toggle":
+			cur, ok := s.store.AccountByID(id)
+			if !ok {
+				writeErr(w, 404, "account not found", "not_found")
+				return
+			}
+			enabled := !cur.Enabled
+			var in struct {
+				Enabled *bool `json:"enabled"`
+			}
+			_ = decodeBody(r, &in)
+			if in.Enabled != nil {
+				enabled = *in.Enabled
+			}
+			s.store.SetAccountEnabled(id, enabled)
+			_ = s.store.Flush()
+			writeJSON(w, 200, map[string]any{"enabled": enabled})
+		case r.Method == http.MethodPost && action == "role":
+			var in struct {
+				Role string `json:"role"`
+			}
+			_ = decodeBody(r, &in)
+			if !s.store.SetAccountRole(id, in.Role) {
+				writeErr(w, 400, "invalid role (admin|operator) or unknown account", "invalid_request")
+				return
+			}
+			_ = s.store.Flush()
+			writeJSON(w, 200, map[string]any{"role": in.Role})
+		case r.Method == http.MethodPost && action == "password":
+			var in struct {
+				Password string `json:"password"`
+			}
+			if err := decodeBody(r, &in); err != nil {
+				writeErr(w, 400, "bad JSON", "invalid_request")
+				return
+			}
+			if len(in.Password) < 8 {
+				writeErr(w, 400, "password must be at least 8 characters", "invalid_request")
+				return
+			}
+			if !s.store.HasAccount(id) {
+				writeErr(w, 404, "account not found", "not_found")
+				return
+			}
+			s.store.SetAccountPassword(id, in.Password)
+			_ = s.store.Flush()
+			writeJSON(w, 200, map[string]any{"ok": true})
+		default:
+			writeErr(w, 404, "not found", "not_found")
+		}
+	case r.Method == http.MethodGet && r.URL.Path == "/api/providers":
+		writeJSON(w, 200, s.store.AllProviders())
+	case r.Method == http.MethodPost && r.URL.Path == "/api/providers":
+		var in struct {
+			Label     string `json:"label"`
+			BaseURL   string `json:"base_url"`
+			SystemOne bool   `json:"system_one"`
+		}
+		if err := decodeBody(r, &in); err != nil {
+			writeErr(w, 400, "bad JSON", "invalid_request")
+			return
+		}
+		if !validBaseURL(in.BaseURL) {
+			writeErr(w, 400, "base_url must be an http(s) URL", "invalid_request")
+			return
+		}
+		prov := s.store.AddCustomProvider(in.Label, in.BaseURL, in.SystemOne)
+		_ = s.store.Flush()
+		writeJSON(w, 201, prov)
+	case r.Method == http.MethodDelete && len(parts) == 3 && parts[1] == "providers":
+		id := parts[2]
+		if isBuiltinProvider(id) {
+			writeErr(w, 400, "built-in providers cannot be deleted", "invalid_request")
+			return
+		}
+		deleted, inUse := s.store.DeleteCustomProvider(id)
+		if inUse {
+			writeErr(w, 409, "provider is still used by upstream keys — delete those keys first", "conflict")
+			return
+		}
+		_ = s.store.Flush()
+		writeJSON(w, 200, map[string]any{"deleted": deleted})
+	case r.Method == http.MethodGet && r.URL.Path == "/api/upstream-keys":
+		out := []upstreamJSON{}
+		for _, k := range s.store.UpstreamList() {
+			out = append(out, s.toUpstreamJSON(k, now))
+		}
+		writeJSON(w, 200, out)
+	case r.Method == http.MethodPost && r.URL.Path == "/api/upstream-keys":
+		var in struct {
+			Provider     string `json:"provider"`
+			Label        string `json:"label"`
+			APIKey       string `json:"api_key"`
+			BaseURL      string `json:"base_url"`
+			TokenLimit   int64  `json:"token_limit"`
+			RequestLimit int64  `json:"request_limit"`
+			Enabled      *bool  `json:"enabled"`
+		}
+		if err := decodeBody(r, &in); err != nil {
+			writeErr(w, 400, "bad JSON", "invalid_request")
+			return
+		}
+		if !s.store.KnowsProvider(in.Provider) {
+			writeErr(w, 400, "unknown provider", "invalid_request")
+			return
+		}
+		// API key optional: keyless providers (e.g. OVHcloud AI Endpoints free
+		// models, LLM7.io, Kilo Code free pool) answer anonymously; an empty key
+		// simply means no Authorization header is sent upstream.
+		in.APIKey = strings.TrimSpace(in.APIKey)
+		if in.Label == "" {
+			in.Label = in.Provider
+		}
+		k, err := s.store.AddUpstream(in.Label, in.Provider, in.APIKey, in.BaseURL, in.TokenLimit, in.RequestLimit)
+		if err != nil {
+			if errors.Is(err, errDuplicateProviderKey) {
+				writeErr(w, 400, err.Error(), "invalid_request")
+			} else {
+				writeErr(w, 500, err.Error(), "server_error")
+			}
+			return
+		}
+		if in.Enabled != nil && !*in.Enabled {
+			s.store.SetUpstreamEnabled(k.ID, false)
+		}
+		_ = s.store.Flush()
+		go s.probeAndVerify(k.ID)
+		writeJSON(w, 201, s.toUpstreamJSON(k, now))
+	case r.Method == http.MethodGet && r.URL.Path == "/api/router-keys":
+		out := []routerJSON{}
+		for _, k := range s.store.RouterList() {
+			out = append(out, toRouterJSON(k, now))
+		}
+		writeJSON(w, 200, out)
+	case r.Method == http.MethodPost && r.URL.Path == "/api/router-keys":
+		var in struct {
+			Label        string `json:"label"`
+			TokenLimit   int64  `json:"token_limit"`
+			RequestLimit int64  `json:"request_limit"`
+			ExpiresAt    int64  `json:"expires_at"`
+		}
+		if err := decodeBody(r, &in); err != nil {
+			writeErr(w, 400, "bad JSON", "invalid_request")
+			return
+		}
+		if in.Label == "" {
+			in.Label = "router key"
+		}
+		k, full, err := s.store.AddRouter(in.Label, in.TokenLimit, in.RequestLimit, in.ExpiresAt)
+		if err != nil {
+			writeErr(w, 500, err.Error(), "server_error")
+			return
+		}
+		_ = s.store.Flush()
+		writeJSON(w, 201, map[string]any{"key": full, "router_key": toRouterJSON(k, now)})
+	case r.Method == http.MethodPost && r.URL.Path == "/api/probe-all":
+		go s.probeAll(false)
+		writeJSON(w, 202, map[string]any{"started": true})
+	case r.Method == http.MethodPost && r.URL.Path == "/api/playground/chat":
+		// Playground runs as the signed-in console user (no router key needed);
+		// it shares the exact chat pipeline and error shapes with /v1, recording
+		// events with RouterID "" just like the MCP chat_completion tool.
+		s.chatCompletions(w, r, nil, "/chat/completions")
+	case r.Method == http.MethodPost && r.URL.Path == "/api/verify-models":
+		started := 0
+		for _, k := range s.store.UpstreamList() {
+			if !k.Enabled || len(k.Models) == 0 {
+				continue
+			}
+			if s.startVerify(k.ID) {
+				started++
+			}
+		}
+		writeJSON(w, 202, map[string]any{"started": started > 0, "keys": started})
+	case r.Method == http.MethodGet && r.URL.Path == "/api/models":
+		// Includes user-hidden models (flagged "hidden") so the Models page can
+		// gray them out and offer unhide; /v1/models and routing exclude them.
+		writeJSON(w, 200, s.store.ModelsDetailAll())
+	case r.Method == http.MethodGet && r.URL.Path == "/api/models/benchmark":
+		writeJSON(w, 200, s.benchmarkStatus())
+	case r.Method == http.MethodPost && r.URL.Path == "/api/models/benchmark":
+		var in struct {
+			Model string `json:"model"`
+		}
+		if err := decodeBody(r, &in); err != nil {
+			writeErr(w, 400, "bad JSON", "invalid_request")
+			return
+		}
+		canon := CanonicalModel(in.Model)
+		found := false
+		for _, m := range s.store.ModelsDetailAll() {
+			if m.Canonical == canon {
+				found = true
+				break
+			}
+		}
+		if !found {
+			writeErr(w, 404, "model not found: "+in.Model, "model_not_found")
+			return
+		}
+		groups := s.store.BenchProviderCandidatesFor(canon)
+		if len(groups) == 0 {
+			writeErr(w, 400, "no available provider for model "+canon, "model_not_available")
+			return
+		}
+		targets := make([]benchTask, 0, len(groups))
+		for _, attempts := range groups {
+			if len(attempts) == 0 {
+				continue
+			}
+			targets = append(targets, benchTask{Canonical: canon, Attempts: attempts})
+		}
+		if !s.startBenchmark(targets) {
+			writeErr(w, 409, "a benchmark is already running", "conflict")
+			return
+		}
+		writeJSON(w, 202, map[string]any{"started": true, "models": 1, "total": len(targets)})
+	case r.Method == http.MethodPost && r.URL.Path == "/api/models/benchmark-all":
+		// One identical short streaming request per provider of every
+		// non-hidden model, trying that provider's keys until one succeeds;
+		// low token budget, same prompt for all.
+		if s.benchmarkStatus().Running {
+			writeErr(w, 409, "a benchmark is already running", "conflict")
+			return
+		}
+		models := 0
+		var targets []benchTask
+		for _, m := range s.store.ModelsDetailAll() {
+			if m.Hidden {
+				continue
+			}
+			groups := s.store.BenchProviderCandidatesFor(m.Canonical)
+			if len(groups) == 0 {
+				continue
+			}
+			models++
+			for _, attempts := range groups {
+				if len(attempts) == 0 {
+					continue
+				}
+				targets = append(targets, benchTask{Canonical: m.Canonical, Attempts: attempts})
+			}
+		}
+		if len(targets) == 0 {
+			writeErr(w, 400, "no available models to benchmark", "model_not_available")
+			return
+		}
+		if !s.startBenchmark(targets) {
+			writeErr(w, 409, "a benchmark is already running", "conflict")
+			return
+		}
+		writeJSON(w, 202, map[string]any{"started": true, "models": models, "total": len(targets)})
+	case r.Method == http.MethodPost && r.URL.Path == "/api/models/hide":
+		var in struct {
+			Model  string `json:"model"`
+			Hidden bool   `json:"hidden"`
+		}
+		if err := decodeBody(r, &in); err != nil {
+			writeErr(w, 400, "bad JSON", "invalid_request")
+			return
+		}
+		canon := CanonicalModel(in.Model)
+		found := false
+		for _, m := range s.store.ModelsDetailAll() {
+			if m.Canonical == canon {
+				found = true
+				break
+			}
+		}
+		if !found {
+			writeErr(w, 404, "model not found: "+in.Model, "model_not_found")
+			return
+		}
+		s.store.SetModelHidden(canon, in.Hidden)
+		_ = s.store.Flush()
+		writeJSON(w, 200, map[string]any{"model": canon, "hidden": in.Hidden})
+	case r.Method == http.MethodGet && r.URL.Path == "/api/stats":
+		st := s.store.Stats()
+		st.DisplayHost = displayHost(s.cfg)
+		st.Port = s.cfg.Port
+		writeJSON(w, 200, st)
+	case r.Method == http.MethodPost && r.URL.Path == "/api/stats/reset":
+		s.store.ResetStats()
+		_ = s.store.Flush()
+		writeJSON(w, 200, map[string]any{"reset": true})
+	case r.Method == http.MethodGet && r.URL.Path == "/api/requests":
+		// Full stored request history, newest first (events only — prompts and
+		// responses are never recorded). Capped at 10 MB in Store.
+		writeJSON(w, 200, s.store.EventsList())
+	case r.Method == http.MethodDelete && len(parts) == 3 && parts[1] == "upstream-keys":
+		s.store.DeleteUpstream(parts[2])
+		_ = s.store.Flush()
+		writeJSON(w, 200, map[string]any{"deleted": true})
+	case r.Method == http.MethodDelete && len(parts) == 3 && parts[1] == "router-keys":
+		s.store.DeleteRouter(parts[2])
+		_ = s.store.Flush()
+		writeJSON(w, 200, map[string]any{"deleted": true})
+	// actions: /api/upstream-keys/{id}/probe|toggle|reset , /api/router-keys/{id}/toggle|reset
+	case len(parts) == 4 && parts[1] == "upstream-keys":
+		id, action := parts[2], parts[3]
+		switch {
+		case r.Method == http.MethodPost && action == "probe":
+			s.probeOne(id)
+			for _, k := range s.store.UpstreamList() {
+				if k.ID == id {
+					writeJSON(w, 200, s.toUpstreamJSON(k, time.Now().Unix()))
+					return
+				}
+			}
+			writeErr(w, 404, "key not found", "not_found")
+		case r.Method == http.MethodPost && action == "toggle":
+			var in struct {
+				Enabled *bool `json:"enabled"`
+			}
+			_ = decodeBody(r, &in)
+			found, current := false, false
+			for _, k := range s.store.UpstreamList() {
+				if k.ID == id {
+					found, current = true, k.Enabled
+				}
+			}
+			if !found {
+				writeErr(w, 404, "key not found", "not_found")
+				return
+			}
+			enabled := !current
+			if in.Enabled != nil {
+				enabled = *in.Enabled
+			}
+			s.store.SetUpstreamEnabled(id, enabled)
+			_ = s.store.Flush()
+			if enabled {
+				go s.probeAndVerify(id)
+			}
+			writeJSON(w, 200, map[string]any{"enabled": enabled})
+		case r.Method == http.MethodPost && action == "reset":
+			s.store.ResetUpstreamCounters(id)
+			_ = s.store.Flush()
+			writeJSON(w, 200, map[string]any{"reset": true})
+		case r.Method == http.MethodPost && action == "rename":
+			var in struct {
+				Label string `json:"label"`
+			}
+			if err := decodeBody(r, &in); err != nil {
+				writeErr(w, 400, "bad JSON", "invalid_request")
+				return
+			}
+			label := strings.TrimSpace(in.Label)
+			if label == "" || len(label) > 120 {
+				writeErr(w, 400, "label is required (1–120 characters)", "invalid_request")
+				return
+			}
+			if !s.store.RenameUpstream(id, label) {
+				writeErr(w, 404, "key not found", "not_found")
+				return
+			}
+			_ = s.store.Flush()
+			for _, k := range s.store.UpstreamList() {
+				if k.ID == id {
+					writeJSON(w, 200, s.toUpstreamJSON(k, time.Now().Unix()))
+					return
+				}
+			}
+			writeJSON(w, 200, map[string]any{"id": id, "label": label})
+		case r.Method == http.MethodPost && action == "verify-models":
+			var target *UpstreamKey
+			for _, k := range s.store.UpstreamList() {
+				if k.ID == id {
+					target = k
+				}
+			}
+			if target == nil {
+				writeErr(w, 404, "key not found", "not_found")
+				return
+			}
+			if len(target.Models) == 0 {
+				writeErr(w, 400, "key has no probed models yet — probe it first", "invalid_request")
+				return
+			}
+			// Manual verify re-checks the whole catalog even if a run for this
+			// key is paused/running (it is superseded).
+			s.restartVerify(id)
+			writeJSON(w, 202, map[string]any{"started": true, "models": len(target.Models)})
+		default:
+			writeErr(w, 404, "not found", "not_found")
+		}
+	case len(parts) == 4 && parts[1] == "router-keys":
+		id, action := parts[2], parts[3]
+		switch {
+		case r.Method == http.MethodPost && action == "toggle":
+			var in struct {
+				Enabled *bool `json:"enabled"`
+			}
+			_ = decodeBody(r, &in)
+			found, current := false, false
+			for _, k := range s.store.RouterList() {
+				if k.ID == id {
+					found, current = true, k.Enabled
+				}
+			}
+			if !found {
+				writeErr(w, 404, "key not found", "not_found")
+				return
+			}
+			enabled := !current
+			if in.Enabled != nil {
+				enabled = *in.Enabled
+			}
+			s.store.SetRouterEnabled(id, enabled)
+			_ = s.store.Flush()
+			writeJSON(w, 200, map[string]any{"enabled": enabled})
+		case r.Method == http.MethodPost && action == "reset":
+			s.store.ResetRouterCounters(id)
+			_ = s.store.Flush()
+			writeJSON(w, 200, map[string]any{"reset": true})
+		default:
+			writeErr(w, 404, "not found", "not_found")
+		}
+	default:
+		writeErr(w, 404, "not found", "not_found")
+	}
+}
+
+// ---------- routing ----------
+
+func writeHTML(w http.ResponseWriter, status int, page []byte) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'")
+	w.WriteHeader(status)
+	_, _ = w.Write(page)
+}
+
+func renderLoginPage(errMsg, username string) []byte {
+	page := string(loginHTML)
+	errHTML := ""
+	if errMsg != "" {
+		errHTML = `<p class="login-error" role="alert">` + html.EscapeString(errMsg) + `</p>`
+	}
+	page = strings.Replace(page, "<!--LOGIN_ERROR-->", errHTML, 1)
+	page = strings.Replace(page, "<!--LOGIN_USER-->", html.EscapeString(username), 1)
+	return []byte(page)
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		if s.uiPrincipal(r) != nil {
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
+		writeHTML(w, 200, renderLoginPage("", ""))
+	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		if err := r.ParseForm(); err != nil {
+			writeHTML(w, 400, renderLoginPage("Could not read the form. Try again.", ""))
+			return
+		}
+		user := strings.TrimSpace(r.PostFormValue("username"))
+		pass := r.PostFormValue("password")
+		if user == "" || pass == "" {
+			writeHTML(w, 401, renderLoginPage("Enter your username and password.", user))
+			return
+		}
+		p, fail := s.checkCredentials(user, pass)
+		if p == nil {
+			writeHTML(w, 401, renderLoginPage(fail, user))
+			return
+		}
+		tok := s.createSession(p)
+		_ = s.store.Flush()
+		http.SetCookie(w, &http.Cookie{
+			Name: sessionCookie, Value: tok, Path: "/", HttpOnly: true,
+			SameSite: http.SameSiteLaxMode, MaxAge: int(sessionTTL / time.Second),
+		})
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	s.destroySession(r)
+	_ = s.store.Flush()
+	http.SetCookie(w, &http.Cookie{
+		Name: sessionCookie, Value: "", Path: "/", HttpOnly: true,
+		SameSite: http.SameSiteLaxMode, MaxAge: -1,
+	})
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+func (s *Server) route(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	switch {
+	case path == "/login":
+		s.handleLogin(w, r)
+	case path == "/logout":
+		s.handleLogout(w, r)
+	case path == "/favicon.svg":
+		w.Header().Set("Content-Type", "image/svg+xml")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.WriteHeader(200)
+		_, _ = w.Write(faviconSVG)
+	case path == "/favicon.ico":
+		http.Redirect(w, r, "/favicon.svg", http.StatusMovedPermanently)
+	case (path == "/license" || path == "/third-party-notices") && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+		body := licenseFile
+		if path == "/third-party-notices" {
+			body = thirdPartyNotices
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		w.WriteHeader(200)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write(body)
+		}
+	case path == "/" && r.Method == http.MethodGet:
+		if s.uiPrincipal(r) == nil {
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+		writeHTML(w, 200, uiHTML)
+	case path == "/healthz":
+		writeJSON(w, 200, map[string]any{"status": "ok", "time": time.Now().Unix()})
+	case path == "/mcp":
+		p := s.principalFromRequest(r)
+		if p == nil {
+			w.Header().Set("WWW-Authenticate", `Basic realm="Model Router"`)
+			writeErr(w, 401, "login required", "unauthorized")
+			return
+		}
+		s.handleMCP(w, r, p)
+	case strings.HasPrefix(path, "/api/"):
+		p := s.principalFromRequest(r)
+		if p == nil {
+			writeErr(w, 401, "login required", "unauthorized")
+			return
+		}
+		s.handleAPI(w, r, p)
+	case strings.HasPrefix(path, "/v1/"):
+		s.handleV1(w, r)
+	default:
+		writeErr(w, 404, "not found", "not_found")
+	}
+}
+
+func main() {
+	debug.SetGCPercent(100)
+	debug.SetMemoryLimit(384 << 20) // headroom for high concurrency without GC thrash
+	cfg := loadConfig()
+	dataDir := filepath.Dir(cfg.DataFile)
+	masterKey, err := loadMasterKey(dataDir)
+	if err != nil {
+		log.Fatalf("master key: %v", err)
+	}
+	store, err := LoadStore(cfg.DataFile, masterKey)
+	if err != nil {
+		log.Fatalf("load store: %v", err)
+	}
+	srv := NewServer(cfg, store)
+	if cfg.AdminPasswordGenerated {
+		log.Printf("admin password (generated for this run): %s", cfg.AdminPassword)
+	}
+
+	// Background: coalesced flush (SD wear), periodic probe of all keys.
+	go func() {
+		t := time.NewTicker(10 * time.Second)
+		defer t.Stop()
+		for range t.C {
+			_ = store.Flush()
+		}
+	}()
+	go func() {
+		// Automatic passes refresh healthy keys every PROBE_INTERVAL and resume
+		// interrupted verification; unavailable keys are probed on their own
+		// expanding backoff schedule (checked every 5s for due NextProbe times).
+		srv.probeAll(true)
+		srv.resumeUnverified()
+		probeTick := time.NewTicker(cfg.ProbeInterval)
+		dueTick := time.NewTicker(5 * time.Second)
+		defer probeTick.Stop()
+		defer dueTick.Stop()
+		for {
+			select {
+			case <-probeTick.C:
+				srv.probeAll(true)
+				srv.resumeUnverified()
+			case <-dueTick.C:
+				srv.probeDueUnavailable()
+			}
+		}
+	}()
+
+	httpSrv := &http.Server{
+		Addr:              cfg.Host + ":" + cfg.Port,
+		Handler:           http.HandlerFunc(srv.route),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+	go func() {
+		log.Printf("Model Router listening on http://%s:%s  (data: %s)", displayHost(cfg), cfg.Port, cfg.DataFile)
+		if store.routerCount() == 0 && (cfg.Host == "" || cfg.Host == "0.0.0.0" || cfg.Host == "::") {
+			log.Printf("WARNING: no router keys exist and the API is bound to all interfaces — /v1 is OPEN to anyone who can reach this host. Create a router key in the UI, or set HOST=127.0.0.1.")
+		}
+		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("serve: %v", err)
+		}
+	}()
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	<-sig
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = httpSrv.Shutdown(ctx)
+	_ = store.Flush()
+	log.Println("shutdown complete")
+}
+
+// ---------- /v1 API ----------
+
+func isAnthropicClient(r *http.Request) bool {
+	return r.Header.Get("anthropic-version") != ""
+}
+
+func (s *Server) handleV1(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	authFmt := fmtOpenAI
+	if isAnthropicClient(r) {
+		authFmt = fmtAnthropic
+	}
+	if path == "/v1/models" && r.Method == http.MethodGet {
+		if _, ok := s.authenticateFmt(w, r, authFmt); !ok {
+			return
+		}
+		s.listModels(w, r)
+		return
+	}
+	if strings.HasPrefix(path, "/v1/models/") && r.Method == http.MethodGet {
+		if _, ok := s.authenticateFmt(w, r, authFmt); !ok {
+			return
+		}
+		s.getModel(w, r, strings.TrimPrefix(path, "/v1/models/"))
+		return
+	}
+	if (path == "/v1/chat/completions" || path == "/v1/completions") && r.Method == http.MethodPost {
+		rk, ok := s.authenticateFmt(w, r, fmtOpenAI)
+		if !ok {
+			return
+		}
+		suffix := "/chat/completions"
+		if path == "/v1/completions" {
+			suffix = "/completions"
+		}
+		s.chatCompletions(w, r, rk, suffix)
+		return
+	}
+	if path == "/v1/messages" && r.Method == http.MethodPost {
+		rk, ok := s.authenticateFmt(w, r, fmtAnthropic)
+		if !ok {
+			return
+		}
+		s.anthropicMessages(w, r, rk)
+		return
+	}
+	if path == "/v1/messages/count_tokens" && r.Method == http.MethodPost {
+		if _, ok := s.authenticateFmt(w, r, fmtAnthropic); !ok {
+			return
+		}
+		s.anthropicCountTokens(w, r)
+		return
+	}
+	if path == "/v1/systemone" && r.Method == http.MethodPost {
+		rk, ok := s.authenticateFmt(w, r, fmtSystemOne)
+		if !ok {
+			return
+		}
+		s.systemOne(w, r, rk)
+		return
+	}
+	if path == "/v1/responses" && r.Method == http.MethodPost {
+		rk, ok := s.authenticateFmt(w, r, fmtOpenAI)
+		if !ok {
+			return
+		}
+		s.responsesAPI(w, r, rk)
+		return
+	}
+	if path == "/v1/embeddings" && r.Method == http.MethodPost {
+		rk, ok := s.authenticateFmt(w, r, fmtOpenAI)
+		if !ok {
+			return
+		}
+		s.embeddingsAPI(w, r, rk)
+		return
+	}
+	writeErr(w, 404, "not found: "+path, "not_found")
+}
+
+func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
+	now := time.Now().Unix()
+	if isAnthropicClient(r) {
+		created := time.Unix(now, 0).UTC().Format(time.RFC3339)
+		mk := func(id string) map[string]any {
+			return map[string]any{"id": id, "type": "model", "display_name": id, "created_at": created}
+		}
+		data := []any{mk("model-router"), mk("Model Router"), mk("model-router-free"), mk("Model Router Free"), mk("model-router-uncensored"), mk("Model Router Uncensored")}
+		for _, m := range s.store.ModelsDetail() {
+			data = append(data, mk(m.Canonical))
+		}
+		writeJSON(w, 200, map[string]any{
+			"data": data, "first_id": "model-router",
+			"last_id": data[len(data)-1].(map[string]any)["id"], "has_more": false,
+		})
+		return
+	}
+	data := []any{
+		map[string]any{"id": "model-router", "object": "model", "created": now, "owned_by": "model-router"},
+		map[string]any{"id": "Model Router", "object": "model", "created": now, "owned_by": "model-router"},
+		map[string]any{"id": "model-router-free", "object": "model", "created": now, "owned_by": "model-router"},
+		map[string]any{"id": "Model Router Free", "object": "model", "created": now, "owned_by": "model-router"},
+		map[string]any{"id": "model-router-uncensored", "object": "model", "created": now, "owned_by": "model-router"},
+		map[string]any{"id": "Model Router Uncensored", "object": "model", "created": now, "owned_by": "model-router"},
+	}
+	for _, m := range s.store.ModelsDetail() {
+		// API model lists use canonical ids only; the "(available/total)"
+		// counter lives in the web UI's /api/models table.
+		data = append(data, map[string]any{
+			"id": m.Canonical, "object": "model", "created": now, "owned_by": "model-router",
+		})
+	}
+	writeJSON(w, 200, map[string]any{"object": "list", "data": data})
+}
+
+func (s *Server) getModel(w http.ResponseWriter, r *http.Request, id string) {
+	now := time.Now().Unix()
+	anthropic := isAnthropicClient(r)
+	created := time.Unix(now, 0).UTC().Format(time.RFC3339)
+	if autoModelName(id) != "" {
+		if anthropic {
+			writeJSON(w, 200, map[string]any{"id": id, "type": "model", "display_name": id, "created_at": created})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"id": id, "object": "model", "created": now, "owned_by": "model-router"})
+		return
+	}
+	canon := CanonicalModel(id)
+	for _, m := range s.store.ModelsDetail() {
+		if m.Canonical == canon {
+			if anthropic {
+				writeJSON(w, 200, map[string]any{"id": m.Canonical, "type": "model", "display_name": m.Canonical, "created_at": created})
+				return
+			}
+			writeJSON(w, 200, map[string]any{"id": m.Canonical, "object": "model", "created": now, "owned_by": "model-router"})
+			return
+		}
+	}
+	writeErr(w, 404, "model not found: "+id, "model_not_found")
+}
+
+// ---------- token estimation ----------
+
+type usage struct {
+	PromptTokens     int64 `json:"prompt_tokens"`
+	CompletionTokens int64 `json:"completion_tokens"`
+	TotalTokens      int64 `json:"total_tokens"`
+}
+
+func estimateTokensFromText(s string) int64 {
+	if s == "" {
+		return 0
+	}
+	n := (int64(len(s)) + 3) / 4
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
+func collectStrings(v any, b *strings.Builder) {
+	switch t := v.(type) {
+	case string:
+		b.WriteString(t)
+		b.WriteByte('\n')
+	case []any:
+		for _, e := range t {
+			collectStrings(e, b)
+		}
+	case map[string]any:
+		for _, e := range t {
+			collectStrings(e, b)
+		}
+	}
+}
+
+func estimatePrompt(body map[string]json.RawMessage) int64 {
+	var text strings.Builder
+	for _, key := range []string{"messages", "prompt"} {
+		raw, ok := body[key]
+		if !ok {
+			continue
+		}
+		var v any
+		if json.Unmarshal(raw, &v) == nil {
+			collectStrings(v, &text)
+		}
+	}
+	return estimateTokensFromText(text.String())
+}
+
+func estimateCompletionFromJSON(body []byte) int64 {
+	var v struct {
+		Choices []struct {
+			Message struct {
+				Content   json.RawMessage `json:"content"`
+				ToolCalls json.RawMessage `json:"tool_calls"`
+			} `json:"message"`
+			Text string `json:"text"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal(body, &v) != nil {
+		return 0
+	}
+	var total int64
+	for _, c := range v.Choices {
+		total += int64(rawContentLen(c.Message.Content))
+		if tc := strings.TrimSpace(string(c.Message.ToolCalls)); tc != "" && tc != "null" {
+			total += int64(len(tc))
+		}
+		total += int64(len(c.Text))
+	}
+	if total <= 0 {
+		return 0
+	}
+	return (total + 3) / 4
+}
+
+func usageFromJSON(body []byte) usage {
+	var v struct {
+		Usage usage `json:"usage"`
+	}
+	_ = json.Unmarshal(body, &v)
+	return v.Usage
+}
+
+// ---------- chat routing core ----------
+
+// planAttempts returns (attempts, autoName, canonical). autoName is
+// "model-router" for auto, "model-router-free" for auto restricted to
+// free-named models, "model-router-uncensored" for auto restricted to
+// uncensored/heretic models, or "" for a named model request.
+func (s *Server) planAttempts(requested string) (attempts []Attempt, auto string, canon string) {
+	if auto = autoModelName(requested); auto != "" {
+		return s.planAutoAttempts(nil, 6, auto), auto, ""
+	}
+	canon = CanonicalModel(requested)
+	cands := s.store.CandidatesFor(canon)
+	if len(cands) > 8 {
+		cands = cands[:8]
+	}
+	return cands, "", canon
+}
+
+// modelAutoRank adds a local benchmark speed bonus (up to +40 from effective
+// speed tok/s / (1 + TTFT seconds)) to the heuristic quality score; unbenchmarked
+// models keep their plain score.
+func modelAutoRank(m ModelDetail) float64 {
+	rank := float64(m.Score)
+	if m.BenchTPS <= 0 {
+		return rank
+	}
+	eff := m.BenchTPS / (1 + float64(m.BenchTTFTMS)/1000)
+	bonus := eff * 0.5
+	if bonus > 40 {
+		bonus = 40
+	}
+	return rank + bonus
+}
+
+const maxAutoAttempts = 128
+
+// planAutoAttempts orders automatic routing: models with a verified-accessible
+// key come first (so auto never prefers a model we know is blocked), then by
+// speed-benchmark-informed rank (modelAutoRank). Up to 2 keys per model; exclude skips
+// already-tried key/model pairs so auto failover can continue in batches past
+// model-scoped rejections. mode selects the model pool: "model-router-free"
+// = free-named only, "model-router-uncensored" = names containing uncensored/
+// heretic, default = ordinary models (excludes uncensored/heretic).
+func (s *Server) planAutoAttempts(exclude map[string]bool, limit int, mode string) []Attempt {
+	var models []ModelDetail
+	switch mode {
+	case "model-router-free":
+		models = s.store.FreeModelsDetail()
+	case "model-router-uncensored":
+		models = s.store.UncensoredModelsDetail()
+	default:
+		for _, m := range s.store.ModelsDetail() {
+			if isUncensoredModel(m.Canonical) {
+				continue
+			}
+			models = append(models, m)
+		}
+		if mode == "model-router" {
+			// Keep provider raw "auto" routers in the model-router pool only;
+			// they are hidden from the catalog, API and Models page.
+			models = append(models, s.store.AutoAliasModelsDetail()...)
+		}
+	}
+	ordered := make([]ModelDetail, 0, len(models))
+	for _, m := range models {
+		if m.Verified > 0 {
+			ordered = append(ordered, m)
+		}
+	}
+	for _, m := range models {
+		if m.Verified == 0 {
+			ordered = append(ordered, m)
+		}
+	}
+	activeModels := s.store.ModelActiveCounts()
+	sort.SliceStable(ordered, func(i, j int) bool {
+		vi, vj := ordered[i].Verified > 0, ordered[j].Verified > 0
+		if vi != vj {
+			return vi
+		}
+		ri := modelAutoRank(ordered[i]) - float64(activeModels[ordered[i].Canonical])*8
+		rj := modelAutoRank(ordered[j]) - float64(activeModels[ordered[j].Canonical])*8
+		if ri != rj {
+			return ri > rj
+		}
+		return ordered[i].Score > ordered[j].Score
+	})
+	seen := map[string]bool{}
+	var attempts []Attempt
+	for _, m := range ordered {
+		var cands []Attempt
+		switch mode {
+		case "model-router-free":
+			cands = s.store.FreeCandidatesFor(m.Canonical)
+		case "model-router-uncensored":
+			cands = s.store.UncensoredCandidatesFor(m.Canonical)
+		default:
+			cands = s.store.CandidatesFor(m.Canonical)
+		}
+		for i, a := range cands {
+			if i >= 2 {
+				break
+			}
+			k := a.Snap.ID + "/" + a.RawModel
+			if seen[k] || exclude[k] {
+				continue
+			}
+			seen[k] = true
+			attempts = append(attempts, a)
+			if len(attempts) >= limit {
+				return attempts
+			}
+		}
+	}
+	return attempts
+}
+
+type chatFailure struct {
+	status      int
+	body        []byte
+	errMsg      string
+	passthrough bool
+	attempt     Attempt
+}
+
+// thinkingModeNormalize accepts the low/medium/high/max aliases used by the
+// Playground/API and maps them to a canonical mode ("" = off/unknown).
+func thinkingModeNormalize(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "low", "minimal":
+		return "low"
+	case "medium":
+		return "medium"
+	case "high":
+		return "high"
+	case "max", "xhigh":
+		return "max"
+	}
+	return ""
+}
+
+// thinkingEffortValue maps a thinking mode onto the OpenAI-compatible
+// reasoning_effort enum. High and Max both use the highest standard effort
+// (providers that accept xhigh may treat it as max when sent explicitly by a
+// client); Low uses the lightest effort.
+func thinkingEffortValue(mode string) string {
+	switch mode {
+	case "low":
+		return "low"
+	case "medium":
+		return "medium"
+	case "high", "max":
+		return "high"
+	}
+	return ""
+}
+
+// thinkingModelSupported reports whether a model's name/family is known to
+// accept OpenAI-compatible reasoning_effort (or is a reasoning model that
+// usually understands it). Other models are left untouched (mode is a no-op).
+func thinkingModelSupported(rawModel string) bool {
+	s := strings.ToLower(CanonicalModel(rawModel))
+	if s == "" {
+		s = strings.ToLower(rawModel)
+	}
+	for _, p := range []string{"o1", "o3", "o4", "gpt-5", "gpt5", "codex"} {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	for _, p := range []string{
+		"gpt-oss", "reasoner", "reasoning", "thinking", "qwq",
+		"gemini-3", "gemini-2-5", "deepseek-r", "deepseek-v4",
+		"qwen3", "qwen-3", "claude-3-7", "claude-4",
+		"claude-opus-4", "claude-sonnet-4", "claude-haiku-4",
+		"glm-4-5", "glm-4-6", "glm-5", "kimi-k2", "grok-4",
+	} {
+		if strings.Contains(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasThinkingInjection reports whether rebuildBody will add reasoning_effort
+// for this request/attempt (used to retry without it if an upstream rejects
+// the parameter).
+func hasThinkingInjection(bodyMap map[string]json.RawMessage, rawModel string) bool {
+	if _, explicit := bodyMap["reasoning_effort"]; explicit {
+		return false
+	}
+	raw, ok := bodyMap["thinking_mode"]
+	if !ok || len(raw) == 0 {
+		return false
+	}
+	var mode string
+	if json.Unmarshal(raw, &mode) != nil {
+		return false
+	}
+	return thinkingModeNormalize(mode) != "" && thinkingModelSupported(rawModel)
+}
+
+func buildBody(bodyMap map[string]json.RawMessage, rawModel string, withThinking bool) []byte {
+	up := make(map[string]json.RawMessage, len(bodyMap)+1)
+	for k, v := range bodyMap {
+		if k == "thinking_mode" {
+			continue // router-side hint; never forwarded upstream
+		}
+		up[k] = v
+	}
+	mb, _ := json.Marshal(rawModel)
+	up["model"] = mb
+	if withThinking && hasThinkingInjection(bodyMap, rawModel) {
+		raw := bodyMap["thinking_mode"]
+		var mode string
+		_ = json.Unmarshal(raw, &mode)
+		if eff := thinkingEffortValue(thinkingModeNormalize(mode)); eff != "" {
+			if eb, err := json.Marshal(eff); err == nil {
+				up["reasoning_effort"] = eb
+			}
+		}
+	}
+	b, _ := json.Marshal(up)
+	return b
+}
+
+// rebuildBody copies the request body map, substitutes the provider-native
+// model id for this attempt, and applies a requested thinking mode when the
+// model supports it. Unsupported models simply ignore the hint.
+func rebuildBody(bodyMap map[string]json.RawMessage, rawModel string) []byte {
+	return buildBody(bodyMap, rawModel, true)
+}
+
+// rebuildBodyPlain is the same body without reasoning_effort, used to retry
+// once if an upstream rejects the thinking parameter.
+func rebuildBodyPlain(bodyMap map[string]json.RawMessage, rawModel string) []byte {
+	return buildBody(bodyMap, rawModel, false)
+}
+
+// executeChat runs one upstream call per attempt, failing over on retryable
+// errors. It returns the winning attempt/usage/body, or a chatFailure:
+// passthrough=true means the upstream status+body should be relayed untouched.
+func (s *Server) executeChat(ctx context.Context, start time.Time, bodyMap map[string]json.RawMessage, suffix string, promptEst int64, attempts []Attempt, auto string) (Attempt, usage, []byte, *chatFailure) {
+	var lastErr string
+	var lastStatus int
+	tried := map[string]bool{}
+	total := 0
+	for {
+		batch := attempts
+		attempts = nil
+		for i := range batch {
+			a := &batch[i]
+			tk := a.Snap.ID + "/" + a.RawModel
+			if tried[tk] {
+				continue
+			}
+			tried[tk] = true
+			total++
+			upBytes := rebuildBody(bodyMap, a.RawModel)
+
+			attemptStart := time.Now()
+			u, status, respBytes, retryAfter, errMsg := s.tryOnce(ctx, a, suffix, upBytes)
+			if (status == 400 || status == 422) && hasThinkingInjection(bodyMap, a.RawModel) {
+				// The upstream rejected reasoning_effort: retry once without it
+				// so the thinking mode is a no-op rather than breaking requests.
+				upBytes = rebuildBodyPlain(bodyMap, a.RawModel)
+				attemptStart = time.Now()
+				u, status, respBytes, retryAfter, errMsg = s.tryOnce(ctx, a, suffix, upBytes)
+			}
+			lat := time.Since(attemptStart).Milliseconds()
+			if status == 200 {
+				if u.TotalTokens == 0 {
+					u.PromptTokens = promptEst
+					u.CompletionTokens = estimateCompletionFromJSON(respBytes)
+					u.TotalTokens = u.PromptTokens + u.CompletionTokens
+				} else if u.PromptTokens == 0 && u.TotalTokens > 0 {
+					u.PromptTokens = promptEst
+					u.CompletionTokens = u.TotalTokens - promptEst
+					if u.CompletionTokens < 0 {
+						u.CompletionTokens = 0
+					}
+				}
+				s.store.RecordAttempt(a.Snap.ID, true, "", 0, lat, u.TotalTokens, "")
+				s.store.RecordThroughput(a.Snap.ID, a.RawModel, u.CompletionTokens, lat)
+				s.store.RecordModelCheck(a.Snap.ID, a.RawModel, "ok", "")
+				return *a, u, respBytes, nil
+			}
+			if retryHintApplies(status, errMsg) {
+				// Model-level "please retry" (e.g. "every provider is rate
+				// limiting this model. please retry"): keep the model ok but
+				// pinned to the slowest throughput, keep the key healthy, and
+				// fail over to other providers/models.
+				s.store.RecordModelRetry(a.Snap.ID, a.RawModel)
+				lastErr, lastStatus = errMsg, status
+				continue
+			}
+			if modelScopedFailure(status, errMsg) {
+				// Model rejected on this key (plan/trial/credits for this model,
+				// unknown model): remember it unavailable, keep the key healthy
+				// and fail over to the next model/key.
+				s.store.RecordModelCheck(a.Snap.ID, a.RawModel, "unavailable", truncate(extractErrorMessage(respBytes), 200))
+				lastErr, lastStatus = errMsg, status
+				continue
+			}
+			failStatus, cooldown, retryable := classify(status, errMsg, retryAfter)
+			if status == 0 {
+				failStatus, cooldown, retryable = "error", 0, true
+			}
+			// A 400 caused by this provider's model/params may succeed elsewhere; in
+			// auto mode a different model may accept the params.
+			if auto != "" && status == 400 {
+				retryable = true
+			}
+			s.store.RecordAttempt(a.Snap.ID, false, failStatus, cooldown, lat, 0, errMsg)
+			lastErr, lastStatus = errMsg, status
+			if !retryable {
+				return *a, usage{}, respBytes, &chatFailure{status: status, body: respBytes, errMsg: errMsg, passthrough: true, attempt: *a}
+			}
+		}
+		// Auto keeps going past model-scoped rejections: plan the next untried
+		// models instead of stopping after the first batch of 6.
+		if auto == "" || total >= maxAutoAttempts {
+			break
+		}
+		// Replan on any failure, not just model-scoped ones, so auto keeps
+		// failing over to other models/providers until one succeeds.
+		attempts = s.planAutoAttempts(tried, 6, auto)
+		if len(attempts) == 0 {
+			break
+		}
+	}
+	return Attempt{}, usage{}, nil, &chatFailure{status: lastStatus, errMsg: lastErr}
+}
+
+// tryOnce: one non-streaming upstream call. status 0 = network error.
+func (s *Server) tryOnce(ctx context.Context, a *Attempt, suffix string, body []byte) (usage, int, []byte, int64, string) {
+	s.store.BeginAttempt(a.Snap.ID, a.Canonical)
+	defer s.store.EndAttempt(a.Snap.ID, a.Canonical)
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.UpstreamTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.Snap.BaseURL+suffix, bytes.NewReader(body))
+	if err != nil {
+		return usage{}, 0, nil, 0, err.Error()
+	}
+	if a.Snap.Secret != "" {
+		req.Header.Set("Authorization", "Bearer "+a.Snap.Secret)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.chat.Do(req)
+	if err != nil {
+		return usage{}, 0, nil, 0, err.Error()
+	}
+	defer resp.Body.Close()
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if resp.StatusCode != 200 {
+		return usage{}, resp.StatusCode, respBytes, rateLimitWaitSec(resp.Header, string(respBytes)), string(respBytes)
+	}
+	return usageFromJSON(respBytes), 200, respBytes, 0, ""
+}
+
+// auto is "" for named-model requests, or the virtual model name
+// ("model-router" / "model-router-free" / "model-router-uncensored") for
+// automatic routing.
+func (s *Server) recordChatEvent(start time.Time, canon string, auto string, status string, a *Attempt, u usage, routerID string) {
+	model := canon
+	if auto != "" {
+		model = auto
+	}
+	ev := &Event{
+		TS: time.Now().Unix(), Model: model, ActualModel: "", Status: status,
+		PromptTokens: u.PromptTokens, CompTokens: u.CompletionTokens,
+		LatencyMS: time.Since(start).Milliseconds(), RouterID: routerID,
+	}
+	if a != nil {
+		ev.ActualModel = a.Canonical
+		ev.Provider = a.Snap.Provider
+		ev.UpstreamID = a.Snap.ID
+		if model == "" {
+			ev.Model = a.Canonical
+		}
+	}
+	s.store.RecordEvent(ev, routerID, u.TotalTokens)
+}
+
+func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request, rk *RouterKey, suffix string) {
+	start := time.Now()
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
+	r.Body.Close()
+	if err != nil {
+		writeErr(w, 400, "could not read request body", "invalid_request")
+		return
+	}
+	var bodyMap map[string]json.RawMessage
+	if err := json.Unmarshal(bodyBytes, &bodyMap); err != nil {
+		writeErr(w, 400, "invalid JSON body", "invalid_request")
+		return
+	}
+	var meta struct {
+		Model  string `json:"model"`
+		Stream bool   `json:"stream"`
+	}
+	_ = json.Unmarshal(bodyBytes, &meta)
+	if strings.TrimSpace(meta.Model) == "" {
+		writeErr(w, 400, "model is required", "invalid_request")
+		return
+	}
+	routerID := ""
+	if rk != nil {
+		routerID = rk.ID
+	}
+	promptEst := estimatePrompt(bodyMap)
+
+	attempts, auto, canon := s.planAttempts(meta.Model)
+	if len(attempts) == 0 {
+		s.recordChatEvent(start, canon, auto, "error", nil, usage{}, routerID)
+		switch auto {
+		case "model-router-free":
+			writeErr(w, 503, "no free model available: add a provider key offering a free model or verify its models", "no_available_provider")
+		case "model-router-uncensored":
+			writeErr(w, 503, "no uncensored model available: add a provider key offering an uncensored or heretic model or verify its models", "no_available_provider")
+		case "model-router":
+			writeErr(w, 503, "no model available: add a provider key in the web UI and wait for its probe to finish", "no_available_provider")
+		default:
+			writeErr(w, 503, fmt.Sprintf("no available provider key for model %q (add/probe a key that offers it)", canon), "model_not_available")
+		}
+		return
+	}
+
+	if meta.Stream {
+		var lastErr string
+		var lastStatus int
+		tried := map[string]bool{}
+		total := 0
+		batch := attempts
+		for {
+			for i := range batch {
+				a := &batch[i]
+				tk := a.Snap.ID + "/" + a.RawModel
+				if tried[tk] {
+					continue
+				}
+				tried[tk] = true
+				total++
+				upBytes := rebuildBody(bodyMap, a.RawModel)
+				attemptStart := time.Now()
+				done, u, failStatus, cooldown, errMsg, status := s.tryStream(w, r, a, suffix, upBytes, promptEst, start, nil)
+				if !done && (status == 400 || status == 422) && hasThinkingInjection(bodyMap, a.RawModel) {
+					upBytes = rebuildBodyPlain(bodyMap, a.RawModel)
+					attemptStart = time.Now()
+					done, u, failStatus, cooldown, errMsg, status = s.tryStream(w, r, a, suffix, upBytes, promptEst, start, nil)
+				}
+				lat := time.Since(attemptStart).Milliseconds()
+				if done {
+					s.store.RecordAttempt(a.Snap.ID, true, "", 0, lat, u.TotalTokens, "")
+					s.store.RecordThroughput(a.Snap.ID, a.RawModel, u.CompletionTokens, lat)
+					s.recordChatEvent(start, canon, auto, "ok", a, u, routerID)
+					return
+				}
+				if failStatus != "" {
+					s.store.RecordAttempt(a.Snap.ID, false, failStatus, cooldown, lat, 0, errMsg)
+				}
+				lastErr, lastStatus = errMsg, status
+			}
+			if auto == "" || total >= maxAutoAttempts {
+				break
+			}
+			batch = s.planAutoAttempts(tried, 6, auto)
+			if len(batch) == 0 {
+				break
+			}
+		}
+		s.recordChatEvent(start, canon, auto, "error", nil, usage{}, routerID)
+		code := lastStatus
+		if code == 0 {
+			code = 502
+		}
+		writeErr(w, 502, fmt.Sprintf("all providers failed (last: %d %s)", code, truncate(lastErr, 200)), "all_providers_failed")
+		return
+	}
+
+	winA, u, respBytes, fail := s.executeChat(r.Context(), start, bodyMap, suffix, promptEst, attempts, auto)
+	if fail == nil {
+		// Rewrite model to what the client asked for; the real model goes in the header.
+		out := respBytes
+		var respMap map[string]json.RawMessage
+		if json.Unmarshal(respBytes, &respMap) == nil {
+			display := canon
+			if auto != "" {
+				display = auto
+			}
+			mb, _ := json.Marshal(display)
+			respMap["model"] = mb
+			if b2, err := json.Marshal(respMap); err == nil {
+				out = b2
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Model-Router-Actual-Model", winA.Canonical)
+		w.Header().Set("X-Model-Router-Provider", winA.Snap.Provider)
+		w.Header().Set("X-Model-Router-Upstream-Key", winA.Snap.Label)
+		w.WriteHeader(200)
+		_, _ = w.Write(out)
+		s.recordChatEvent(start, canon, auto, "ok", &winA, u, routerID)
+		return
+	}
+	if fail.passthrough {
+		a := fail.attempt
+		s.recordChatEvent(start, canon, auto, "error", &a, usage{}, routerID)
+		// Pass the upstream error through untouched.
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(fail.status)
+		_, _ = w.Write(fail.body)
+		return
+	}
+	s.recordChatEvent(start, canon, auto, "error", nil, usage{}, routerID)
+	code := fail.status
+	if code == 0 {
+		code = 502
+	}
+	writeErr(w, 502, fmt.Sprintf("all providers failed (last: %d %s)", code, truncate(fail.errMsg, 200)), "all_providers_failed")
+}
+
+// ---------- streaming ----------
+
+// streamSink consumes an upstream SSE byte stream and writes the client
+// format's SSE to w. finish is called once the upstream stream ends.
+type streamSink interface {
+	io.Writer
+	finish()
+	Usage() usage
+}
+
+// streamWriterFactory lets Anthropic/Responses translate upstream SSE chunks;
+// nil means raw pass-through (chat/completions).
+type streamWriterFactory func(w http.ResponseWriter, fl http.Flusher, att Attempt, promptEst int64) streamSink
+
+// streamCapture forwards SSE to the client while harvesting usage/content size.
+type streamCapture struct {
+	w          io.Writer
+	flusher    http.Flusher
+	promptEst  int64
+	pending    []byte
+	usage      usage
+	contentLen int64
+}
+
+func newStreamCapture(w http.ResponseWriter, fl http.Flusher, promptEst int64) *streamCapture {
+	return &streamCapture{w: w, flusher: fl, promptEst: promptEst}
+}
+
+func (c *streamCapture) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	if c.flusher != nil {
+		c.flusher.Flush()
+	}
+	if err != nil {
+		return n, err
+	}
+	c.pending = append(c.pending, p...)
+	for {
+		i := bytes.IndexByte(c.pending, '\n')
+		if i < 0 {
+			break
+		}
+		line := c.pending[:i]
+		c.pending = c.pending[i+1:]
+		c.processLine(line)
+	}
+	if len(c.pending) > 1<<20 { // pathological line; already forwarded
+		c.pending = nil
+	}
+	return n, nil
+}
+
+func (c *streamCapture) processLine(line []byte) {
+	s := strings.TrimSpace(string(line))
+	if !strings.HasPrefix(s, "data:") {
+		return
+	}
+	s = strings.TrimSpace(strings.TrimPrefix(s, "data:"))
+	if s == "" || s == "[DONE]" {
+		return
+	}
+	var chunk struct {
+		Usage   *usage `json:"usage"`
+		Choices []struct {
+			Delta struct {
+				Content          json.RawMessage `json:"content"`
+				ReasoningContent string          `json:"reasoning_content"`
+				Reasoning        string          `json:"reasoning"`
+			} `json:"delta"`
+			Text string `json:"text"`
+		} `json:"choices"`
+	}
+	if json.Unmarshal([]byte(s), &chunk) != nil {
+		return
+	}
+	if chunk.Usage != nil && chunk.Usage.TotalTokens > 0 {
+		c.usage = *chunk.Usage
+	}
+	for _, ch := range chunk.Choices {
+		c.contentLen += int64(rawContentLen(ch.Delta.Content) + len(ch.Delta.ReasoningContent) + len(ch.Delta.Reasoning) + len(ch.Text))
+	}
+}
+
+func (c *streamCapture) finish() {}
+
+func (c *streamCapture) Usage() usage {
+	u := c.usage
+	if u.TotalTokens == 0 {
+		u.PromptTokens = c.promptEst
+		u.CompletionTokens = (c.contentLen + 3) / 4
+		u.TotalTokens = u.PromptTokens + u.CompletionTokens
+	} else if u.PromptTokens == 0 {
+		u.PromptTokens = c.promptEst
+		u.CompletionTokens = u.TotalTokens - u.PromptTokens
+		if u.CompletionTokens < 0 {
+			u.CompletionTokens = 0
+		}
+	}
+	return u
+}
+
+// tryStream returns done=true only once a 200 response has been committed and
+// streamed to the client; there is no failover after that point.
+func (s *Server) tryStream(w http.ResponseWriter, r *http.Request, a *Attempt, suffix string, body []byte, promptEst int64, start time.Time, factory streamWriterFactory) (bool, usage, string, int64, string, int) {
+	s.store.BeginAttempt(a.Snap.ID, a.Canonical)
+	defer s.store.EndAttempt(a.Snap.ID, a.Canonical)
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, a.Snap.BaseURL+suffix, bytes.NewReader(body))
+	if err != nil {
+		return false, usage{}, "error", 0, err.Error(), 0
+	}
+	if a.Snap.Secret != "" {
+		req.Header.Set("Authorization", "Bearer "+a.Snap.Secret)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := s.stream.Do(req)
+	if err != nil {
+		return false, usage{}, "error", 0, err.Error(), 0
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		if retryHintApplies(resp.StatusCode, string(b)) {
+			// Busy model ("please retry"): mark ok + slowest; empty failStatus
+			// tells callers to skip RecordAttempt so the key stays healthy, and
+			// the caller fails over to the next provider/model.
+			s.store.RecordModelRetry(a.Snap.ID, a.RawModel)
+			return false, usage{}, "", 0, string(b), resp.StatusCode
+		}
+		if modelScopedFailure(resp.StatusCode, string(b)) {
+			// Model rejected on this key: mark unavailable, keep the key
+			// healthy (empty failStatus skips RecordAttempt) and fail over.
+			s.store.RecordModelCheck(a.Snap.ID, a.RawModel, "unavailable", truncate(extractErrorMessage(b), 200))
+			return false, usage{}, "", 0, string(b), resp.StatusCode
+		}
+		st, cd, _ := classify(resp.StatusCode, string(b), rateLimitWaitSec(resp.Header, string(b)))
+		return false, usage{}, st, cd, string(b), resp.StatusCode
+	}
+	s.store.RecordModelCheck(a.Snap.ID, a.RawModel, "ok", "")
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Model-Router-Actual-Model", a.Canonical)
+	w.Header().Set("X-Model-Router-Provider", a.Snap.Provider)
+	w.Header().Set("X-Model-Router-Upstream-Key", a.Snap.Label)
+	w.WriteHeader(200)
+	fl, _ := w.(http.Flusher)
+	var sink streamSink
+	if factory != nil {
+		sink = factory(w, fl, *a, promptEst)
+	} else {
+		sink = newStreamCapture(w, fl, promptEst)
+	}
+	_, _ = io.CopyBuffer(sink, resp.Body, make([]byte, 8192))
+	sink.finish()
+	return true, sink.Usage(), "", 0, "", 200
+}

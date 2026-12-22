@@ -1,0 +1,22 @@
+[Unit]
+Description=Model Router
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=modelrouter
+Group=modelrouter
+WorkingDirectory=/opt/model-router
+Environment=DATA_DIR=/var/lib/model-router
+Environment=HOST=0.0.0.0
+Environment=PORT=8471
+EnvironmentFile=-/etc/default/model-router
+ExecStart=/usr/local/bin/modelrouter
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

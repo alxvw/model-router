@@ -1,0 +1,278 @@
+# AGENTS.md — Model Router
+
+Single-binary Go app (stdlib only, no dependencies) that pools provider API keys
+behind one OpenAI-compatible `/v1` router key, with Anthropic + SystemOne
+translation, an embedded web UI, and an embedded MCP server. Designed to run
+well on a Raspberry Pi 3/4: keep it dependency-free, allocation-light, and
+SD-card friendly.
+
+## Commands
+
+```sh
+make build        # native binary ./modelrouter
+make pi3 / pi4    # cross-compile ARM binaries
+go test ./...     # fake-upstream tests (add tests here for new behavior)
+go test -race ./... && go vet ./... && gofmt -w .
+./modelrouter      # http://<LAN-IP>:8471 (printed at startup)
+```
+
+Go 1.23+. Docker: `Dockerfile` (scratch + static binary, port 8471; copies all
+`go:embed` assets — keep its `COPY` list in sync when adding embedded files).
+License: WTFPL v2 for the original code (`LICENSE`); no third-party source
+code is bundled. `THIRD_PARTY_NOTICES.md` records provider-name/trademark
+attribution; both files are embedded and served at `/license` and
+`/third-party-notices`.
+
+## Layout
+
+| File | What |
+|---|---|
+| `main.go` | HTTP server, config, `/` UI, `/api/*` admin API, `/v1/*` routing core (`executeChat`, `tryStream`, `classify`, probing) |
+| `store.go` | State (`data.json`), providers (built-in `builtinProviders` + custom), canonical models, scoring, candidate ranking, accounts, stats |
+| `crypto.go` | AES-256-GCM secret encryption, master key, password hashing |
+| `anthropic.go` | Anthropic Messages ↔ OpenAI translation + Anthropic SSE stream writer |
+| `systemone.go` | `POST /v1/systemone` failover proxy |
+| `responses.go` | OpenAI Responses API ↔ Chat translation (+ SSE writer), embeddings routing |
+| `mcp.go` | MCP server at `POST /mcp` (JSON-RPC tools/list, tools/call, …) |
+| `ui.html` | The whole console UI (embedded via `go:embed`, no external assets/CDN) |
+| `login.html` | Self-contained HTML sign-in page (session cookie auth; Basic still accepted for API/MCP clients) |
+| `favicon.svg` | Embedded site favicon served at `/favicon.svg` (`/favicon.ico` redirects to it) |
+| `LICENSE` / `THIRD_PARTY_NOTICES.md` | Project WTFPL v2 license and provider-name/trademark notice; embedded and served at `/license` and `/third-party-notices` |
+| `main_test.go` | Tests against a fake upstream (behavior keyed off the Bearer secret) |
+
+## Architecture invariants
+
+- **Routing:** `planAttempts()` returns `(attempts, autoName, canon)`; auto =
+  score-ranked models first, ≤6 tries; named = ≤8. `autoName` is `""` for a
+  named model, `"model-router"` for auto (excludes free and uncensored/heretic
+  models), `"model-router-free"` for auto over free-named models only
+  (`FreeModelsDetail`/`FreeCandidatesFor`; aliases `model router free`,
+  `auto-free`), or `"model-router-uncensored"` for auto over models whose
+  canonical contains `uncensored` or `heretic`
+  (`UncensoredModelsDetail`/`UncensoredCandidatesFor`; aliases
+  `model router uncensored`, `auto-uncensored`). `autoName` is echoed as the
+  response model and recorded in events; `planAutoAttempts(exclude, limit,
+  mode)` selects the pool by mode and orders verified models by heuristic
+  `Score` descending. Plans either auto path
+  → `executeChat()` (non-stream) or `tryStream()` (stream).
+  Failover uses `classify()` (401/403 invalid, 429 rate-limited, 402/quota
+  exhausted, 5xx/network retryable). Rate-limit waits come from
+  `rateLimitWaitSec(header, body)` — `Retry-After` (seconds/HTTP date) or a
+  body hint like “next request in 57 min 4 s” (`parseRetryHint`) — and pause
+  the key via `CooldownUntil` (capped at `maxCooldownSec` = 24h) across
+  routing, streaming, probes and verification (`NoteRateLimit` /
+  `NoteVerifyOK`). Once a stream returns 200 it is committed — no failover
+  mid-stream.
+- **Concurrency:** Store keeps transient `active`/`activeModel` maps
+  (`BeginAttempt`/`EndAttempt` in `tryOnce` and `tryStream`); `planAutoAttempts`
+  subtracts 8 per active model from `modelAutoRank`, and `candidatesFor` sorts
+  idle keys before TPS. Transports allow 256 idle / 64 per host, HTTP/2,
+  GCPercent 100 / 384 MB soft limit. Short (<10m) recovery (probe, request or
+  verify) sets `SkipVerifyUntil = now+10m`; `resumeUnverified` skips keys until
+  then. `Flush` serializes via `flushMu`, snapshots under the lock and marshals
+  outside it, restoring `dirty` if a write fails. HTTP server sets a 60s
+  `ReadTimeout` and 1 MiB header cap.
+- **Throughput:** `RecordThroughput` keeps an EWMA of completion tokens/sec per
+  key+raw model (`UpstreamKey.ModelTPS`, ignored for <3 tokens or <20 ms).
+  `CandidatesFor()` ranks available candidates by `Attempt.TPS` descending
+  (unknown = 0 sorts last) before failures/least-used/latency; auto mode
+  inherits it via `CandidatesFor`. Local speed benchmark
+  (`POST /api/models/benchmark {"model":…}`, `POST /api/models/benchmark-all`,
+  status `GET /api/models/benchmark`) benchmarks once per provider per model
+  (`BenchProviderCandidatesFor` groups keys by provider in preference order —
+  available/idle first, cooling fallback — and `benchmarkProviderAttempt`
+  retries the provider's next key on failure; all non-hidden models for -all) with the
+  same tiny streaming prompt (`benchPrompt`, `max_tokens=48`, low credits),
+  2 concurrent with `verifyPace`, measures TTFT and Tok/s, and stores the
+  provider result via `RecordBenchmark` on every key of that provider serving
+  the model (`ModelBench[raw] = BenchResult{TTFTMS,TPS,At}` +
+  `ModelTPS[raw]`). `ModelDetail.Benchmarks` is provider-level
+  (`ProviderBench{Provider,ProviderName,Available,TTFTMS,TPS,At}`, fastest
+  first); auto `modelAutoRank` adds up to +40 speed bonus. No capability-eval
+  or published-score fetch.
+- **Thinking modes:** request bodies may carry `thinking_mode`
+  (`low|medium|high|max`, Playground exposes Off/Low/High/Max); `rebuildBody`
+  strips it and injects OpenAI-compatible `reasoning_effort` only for
+  `thinkingModelSupported` families (OpenAI o1/o3/o4/gpt-5/codex/gpt-oss,
+  Gemini 2.5/3, Claude 3.7/4, DeepSeek reasoning, Qwen3/QwQ, GLM-4.5+/5,
+  Kimi K2, Grok 4, names containing reasoner/reasoning/thinking). Unsupported
+  models are untouched (no-op). `executeChat` and all streaming loops retry
+  once with `rebuildBodyPlain` (no `reasoning_effort`) when upstream returns
+  400/422. Anthropic `/v1/messages` `thinking` budgets and Responses
+  `reasoning.effort` set `thinking_mode`; explicit client `reasoning_effort`
+  is passed through. Playground/UI use custom HTML comboboxes (`createHSelect`,
+  searchable for providers/models), not native `<select>`.
+- **Unavailable-key backoff:** `UpstreamKey.DownSince`/`NextProbe` are set on
+  probe/request failure and `NoteRateLimit`, cleared on success (`RecordProbe`,
+  `RecordAttempt` ok, `NoteVerifyOK`, re-enable). `keyAvailable` requires
+  `DownSince == 0`. `nextUnavailableProbe` computes the schedule (30s×2m, 1m×15m,
+  30m×2h, 1h×4h, 6h→1d, daily→3d, wait→7d, 10m×1h, 3d, plus 30d+5m check).
+  `probeDueUnavailable` runs every 5s in `main()` for due unavailable keys;
+  automatic `probeAll(true)` skips unavailable keys and only refreshes healthy
+  ones on `PROBE_INTERVAL`.
+- **Auto failover:** `executeChat` and all streaming loops (OpenAI chat,
+  Anthropic, Responses) track tried key+raw pairs and replan with
+  `planAutoAttempts(tried, 6, auto)` after any retryable failure up to
+  `maxAutoAttempts` (128), not just after model-scoped rejections.
+- **Retry hints:** `retryHintApplies(status, body)` (body contains `retry` or
+  `try again`, except 401/402/200/network-0) marks a model-level busy response
+  — e.g. “every provider is rate limiting this model. please retry”. Handled
+  in `executeChat`, `tryStream`, `testModelAccess` (`retry_slow`) and
+  `systemone`: `RecordModelRetry` sets the check `ok` and pins `ModelTPS` to
+  `retrySlowTPS` (-1, sorts below unknown 0 → chosen only when no other
+  provider offers the model); the key is NOT paused (`RecordAttempt` skipped)
+  and failover continues. A later real completion overwrites the sentinel via
+  `RecordThroughput` (EWMA only applies when prev > 0).
+- **Per-model checks:** `POST /api/upstream-keys/{id}/verify-models` and
+  `POST /api/verify-models` test each probed model with one minimal chat request
+  (`max_tokens: 1`) and store `ModelChecks` (`ok|unavailable|error`) per key+raw
+  model. Only pairs whose last check is `ok` within 30 days
+  (`modelVerifiedWindowSeconds`, `recentOKCheck`) are indexed in
+  `ModelsDetail()`, counted in `Stats.ModelsExposed`, and routed by
+  `CandidatesFor()` — untested, error, unavailable, and stale pairs are
+  excluded entirely. Real requests record checks too (repeated `ok` refreshes
+  `CheckedAt`; model-scoped 4xx never invalidates the whole key). Verification
+  runs in the background: `verifySem` (2) bounds concurrent keys,
+  `orderVerifyModels` checks `:free` first, `verifyPace` pauses between models.
+  A `429` is transient (`rate_limited`): the model is not recorded, the run
+  releases `verifySem`, sleeps the `Retry-After`/body hint (≤15 min inline, ≤3
+  pauses) and resumes pending models; hourly-style waits (≤3h) schedule a
+  deferred resume via `verifyAfter` keeping the verifying flag set without a
+  worker slot; `401` aborts; per-key manual Verify uses `restartVerify` (new
+  generation supersedes a paused/deferred run; `verifyGen` is monotonic and
+  never reset). Verification 429s also `NoteRateLimit` the key (pausing routing
+  too; an ok result calls `NoteVerifyOK`), and a fresh run on an already
+  cooling-down key defers via `verifyAfter` until the cooldown ends
+  (`resuming=true` on resume). `startVerify` prefills `handled` from
+  `resolvedModels` (recent ok / unavailable) so interrupted runs resume only
+  unresolved models; `restartVerify` re-checks everything. Newly created keys
+  (REST + MCP `add_provider_key`, and re-enabled keys) are probed then verified
+  automatically via `probeAndVerify`.
+- **Models:** provider-native ids are canonicalized by `CanonicalModel`:
+  lower-case; drop `(available/total)` and `:variant` suffixes; drop any
+  leading provider namespace (base name after the last `/`: `stepfun/step-5`,
+  `particle-ai/particle-1`, `crowllm/solar-mini4`, `models/…`, `~vendor/…`);
+  fold `_`, `.` and spaces to `-` (runs collapsed); drop trailing `-free` and
+  `-preview` markers (repeated). E.g. `step-5-preview:free` ≡
+  `stepfun/step-5` → `step-5`; `muse-ember-1.1` ≡ `muse-ember-1-1`;
+  `glm-5.3-flash-free` ≡ `z-ai/glm-5.3-flash:free` → `glm-5-3-flash`.
+  Exception: gateway router aliases (`routerAliasBases`: free, auto,
+  auto-beta, auto-code, fusion, pareto-code, balanced) keep their namespace
+  folded in (`openrouter-free`, `kilo-auto-free`, `vaaya-free`,
+  `openrouter-auto`) and skip `-free`/`-preview` trimming — they are routing
+  pseudo-models, never one model. Their namespace owner is the only provider
+  allowed to serve them (mirrored aliases like Kilo's `openrouter/free` are
+  ignored for `openrouter-free`; `kilo-auto/free` belongs to Kilo), and stored
+  events are re-attributed to the owner on load. Leading hyphenated vendor
+  namespaces (`zai-glm-5-3-flash`, `openai-gpt-oss-20b`, `google-gemma-…`,
+  `meta-llama-…`) are stripped so gateway aliases fold onto the base model.
+  Provider raw `auto` ids (`isAutoAliasModel`: canonical `"auto"`, e.g.
+  Inferbase) are hidden from `ModelsDetail`/`ModelsDetailAll`/`Stats.ModelsExposed`/
+  `/v1/models`/named requests but included only in `planAutoAttempts` for
+  `model-router` via `AutoAliasModelsDetail()`.
+  Free-named canonical models (`isFreeModel`, any canonical containing `free`)
+  are hidden from `ModelsDetail()`, `ModelsDetailAll()`, `Stats.ModelsExposed`,
+  `/v1/models` and named `CandidatesFor()`; they are routed only through the
+  virtual `model-router-free` auto model via `FreeModelsDetail()` /
+  `FreeCandidatesFor()`. Uncensored/heretic models (`isUncensoredModel`, any
+  canonical containing `uncensored` or `heretic`) stay in the ordinary catalog
+  (`ModelsDetail`, `/v1/models`, Models UI) and named routing, but
+  `planAutoAttempts` excludes them from ordinary `model-router` auto and routes
+  them for `model-router-uncensored` via `UncensoredModelsDetail()` /
+  `UncensoredCandidatesFor()`. `autoModelName()` maps requests to the virtual
+  auto names (`model-router`/`Model Router`/`auto`,
+  `model-router-free`/`Model Router Free`/`auto-free`,
+  `model-router-uncensored`/`Model Router Uncensored`/`auto-uncensored`).
+  Dashboard caption is “plus model-router, model-router-free,
+  model-router-uncensored”.
+  `scoreModel()` patterns use dash-normalized names (`gpt-4-1`,
+  `gemini-2-5-pro`, `glm-4-6`, `llama-3-3-70b`, `qwen2-5`). `LoadStore`
+  re-canonicalizes `HiddenModels` keys on load. `ModelsDetail()` builds the index only from
+  probed models with a recent successful check and excludes hidden models;
+  `ModelsDetailAll()` adds `Hidden` flags for the Models page; `scoreModel()`
+  is a name-based heuristic. API model lists (`/v1/models`, `/v1/models/{id}`
+  and MCP `list_models` with `DisplayID` reset to `Canonical`) expose canonical
+  ids only — the `(available/total)` `DisplayID` string stays in the web UI's
+  `/api/models` table/Playground. `HiddenModels` (persisted in `data.json`,
+  `SetModelHidden`, `POST /api/models/hide`, MCP `set_model_hidden`) removes a
+  canonical model from `/v1/models`, `/v1/models/{id}`, `CandidatesFor()`
+  (thus named/auto routing, embeddings, responses, playground), `Stats` and
+  MCP `list_models`, while the UI still lists it grayed out.
+- **Probing:** every key probed on add + every `PROBE_INTERVAL` (default 5m).
+  Probe + real-request outcomes set status/cooldowns/limits accounting.
+  Automatic passes call `probeAll(true)`/`resumeUnverified()` (skip keys whose
+  cooldown is active, then resume unresolved model checks); manual
+  `/api/probe-all`, MCP `probe_all_keys` and per-key Probe use
+  `probeAll(false)`/`probeOne` and force a check.
+- **APIs:** `/v1/chat/completions|completions` (OpenAI), `/v1/messages` +
+  `count_tokens` (Anthropic, `x-api-key` or Bearer), `/v1/systemone`
+  (SystemOne-capable keys only: built-in Kilo Code + custom providers flagged
+  `system_one`), `GET /v1/models` (Anthropic shape when `anthropic-version`
+  header present), `/mcp` (admin Basic auth; read tools any role,
+  `chat_completion`/`probe_all_keys`/`probe_provider_key`/
+  `verify_provider_key_models`/`add_provider_key`/`add_router_key`/
+  `rename_provider_key`/`delete_provider_key`/`delete_router_key`/
+  `set_model_hidden` operator+;
+  `add_router_key` returns the full new key once). `/v1/responses` +
+  `/v1/embeddings` reuse the same routing core. UI API adds `/api/requests` (full
+  request history newest-first), `/api/stats` recent entries capped at 10, and
+  `/api/models` / `/api/models/hide`, and `POST /api/stats/reset` (clears events +
+  key/router token/request counters via `Store.ResetStats`, keeps keys/models).
+  Request history is capped at `maxEventBytes` (10 MB): `Store` tracks event
+  sizes (`eventSizes`/`eventBytes`, not persisted, initialized in `LoadStore`),
+  `trimEventsLocked()` drops oldest events on `RecordEvent`/`Flush`, and
+  `EventsList()` serves `/api/requests`; `Event` itself stores metadata only,
+  never prompts or responses.
+- **Accounts:** UI login only (separate from `/v1` router keys). Roles:
+  admin (all incl. accounts) and operator (keys/providers, Playground, MCP
+  write tools); the viewer role was removed — legacy `viewer` accounts and
+  sessions migrate to `operator` in `LoadStore`; enforced centrally in
+  `handleAPI`/`callMCPTool`. Bootstrap admin = `ADMIN_PASSWORD` env or
+  generated-on-run password printed to the terminal (always exists, any
+  username accepted — legacy). The fully-open fallback when
+  `cfg.AdminPassword == ""` exists only for tests/embedders; `loadConfig()`
+  always sets one in production.
+
+## Security invariants (do not break)
+
+- Provider keys: AES-256-GCM (`enc:v1:`) in `data.json` (0600); master key from
+  `MODELROUTER_MASTER_KEY` or `master.key` (0600) beside the data file. Never
+  store or return plaintext secrets (UI/MCP/APIs show masked `••••last4` only).
+  API keys are optional: blank means a keyless provider (OVHcloud free models,
+  LLM7.io, Kilo free pool) — every upstream request helper (`probeOne`,
+  `testModelAccess`, `tryOnce`, `tryStream`) sets `Authorization: Bearer` only
+  when the secret is non-empty, `toUpstreamJSON` reports `no API key`, and
+  `AddUpstream` skips the duplicate-secret check for empty secrets.
+- Router keys: SHA-256 hash only; full key shown once at creation. Browser
+  session tokens are likewise stored only as SHA-256 hashes (`sessions` in
+  `data.json`), so logins survive restarts until expiry or sign-out.
+- Account passwords: salted iterated SHA-256 (100k rounds), never returned.
+- Usage `Event`s never store prompts/responses. Error shapes must match the
+  client API (OpenAI / Anthropic / SystemOne) — see `writeErr`,
+  `writeAnthropicErr`, `writeSystemOneErr`, `authenticateFmt`.
+- Writes are coalesced (10s flusher + sync flush on key/account CRUD); the
+  store `dirty` flag cleared under lock in `Flush()` — preserve that pattern.
+
+## Config (env)
+
+`HOST` (default `0.0.0.0`), `PORT` (default `8471`), `DATA_DIR`/`DATA_FILE`,
+`MODELROUTER_MASTER_KEY`, `ADMIN_PASSWORD` (unset = generated per run, printed),
+`PROBE_INTERVAL` (5m), `PROBE_TIMEOUT` (10s), `UPSTREAM_TIMEOUT` (120s).
+
+## Conventions
+
+- Stdlib only — no new dependencies without a strong reason (Pi footprint).
+- `gofmt` everything; keep handlers thin, put state logic in `store.go`.
+- New endpoints: register in `route()`/`handleV1`, respect the API's error
+  shape and auth domain, add a fake-upstream test in `main_test.go`.
+- Fake upstream behaviors: secret prefix `badchat` ⇒ chat 429; `key3` +
+  `quota3` ⇒ probe 429; `/systemone` ⇒ canned noul answer; `stream:true` ⇒ SSE.
+- Known shortcuts (documented in README): chars/4 token estimates when
+  providers omit `usage`; Anthropic/Responses translations drop provider-specific
+  output thinking/reasoning blocks, documents, and server-tool blocks (input
+  thinking modes are mapped where supported).
+- Local data and credentials: `data/`, `opencode.json`, `*.key`, `*.tmp`, and
+  built binaries are gitignored — never commit provider keys, the master key,
+  bootstrap/admin passwords, router keys, or MCP Basic credentials. Rotate
+  credentials if a local data file is shared; MCP clients use HTTP Basic against
+  `/mcp`.

@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · Model Router</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>
+:root{
+  color-scheme:light;
+  --paper:#f2eee4; --paper-raised:#faf7ef; --paper-sunk:#e9e4d7;
+  --ink:#1b1a17; --ink-soft:#57534a; --ink-faint:#857f72;
+  --rule:#d3ccbd; --rule-strong:#1b1a17;
+  --signal:#c8421a; --signal-hover:#a83412; --signal-ink:#fff9ef;
+  --accent:#b33a16;
+  --ok:#2c5f36; --ok-bg:#dcebd9; --warn:#7c5310; --warn-bg:#f0e2c0; --bad:#9b2c1b; --bad-bg:#f2d6cd;
+  --font-display:"Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua",Georgia,serif;
+  --font-sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  --radius:2px;
+}
+/* Theme = visual family (data-theme); mode = light/dark (data-mode). */
+:root[data-theme="classic"][data-mode="dark"]{
+  color-scheme:dark;
+  --paper:#131311; --paper-raised:#1b1a18; --paper-sunk:#24231f;
+  --ink:#ece6d8; --ink-soft:#aaa496; --ink-faint:#7d776a;
+  --rule:#33312c; --rule-strong:#ece6d8;
+  --signal:#f0693a; --signal-hover:#ff8156; --signal-ink:#1b120c;
+  --accent:#f58b62;
+  --ok:#8fcf9c; --ok-bg:#17301e; --warn:#e3bd6b; --warn-bg:#33270f; --bad:#f09a86; --bad-bg:#3a1a13;
+}
+:root[data-theme="gruvbox"]{
+  color-scheme:light;
+  --paper:#fbf1c7; --paper-raised:#f9f5d7; --paper-sunk:#ebdbb2;
+  --ink:#3c3836; --ink-soft:#504945; --ink-faint:#7c6f64;
+  --rule:#d5c4a1; --rule-strong:#3c3836;
+  --signal:#d65d0e; --signal-hover:#af3a03; --signal-ink:#fbf1c7;
+  --accent:#b57614;
+  --ok:#79740e; --ok-bg:#e3dfb4; --warn:#b57614; --warn-bg:#f0e2b8; --bad:#9d0006; --bad-bg:#efd3c4;
+  --font-display:ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;
+  --radius:4px;
+}
+:root[data-theme="gruvbox"][data-mode="dark"]{
+  color-scheme:dark;
+  --paper:#282828; --paper-raised:#3c3836; --paper-sunk:#504945;
+  --ink:#ebdbb2; --ink-soft:#d5c4a1; --ink-faint:#a89984;
+  --rule:#504945; --rule-strong:#ebdbb2;
+  --signal:#fe8019; --signal-hover:#fabd2f; --signal-ink:#1d2021;
+  --accent:#fabd2f;
+  --ok:#b8bb26; --ok-bg:#32361a; --warn:#fabd2f; --warn-bg:#3c3836; --bad:#fb4934; --bad-bg:#44211f;
+}
+:root[data-theme="material"]{
+  color-scheme:light;
+  --paper:#fef7ff; --paper-raised:#f7f2fa; --paper-sunk:#ece6f0;
+  --ink:#1d1b20; --ink-soft:#49454f; --ink-faint:#79747e;
+  --rule:#cac4d0; --rule-strong:#79747e;
+  --signal:#6750a4; --signal-hover:#5b458f; --signal-ink:#ffffff;
+  --accent:#625b71;
+  --ok:#146c2e; --ok-bg:#c4eed0; --warn:#7d5700; --warn-bg:#ffdea8; --bad:#b3261e; --bad-bg:#f9dedc;
+  --font-display:Roboto,system-ui,-apple-system,"Segoe UI",sans-serif;
+  --font-sans:Roboto,system-ui,-apple-system,"Segoe UI","Helvetica Neue",Arial,sans-serif;
+  --radius:12px;
+}
+:root[data-theme="material"][data-mode="dark"]{
+  color-scheme:dark;
+  --paper:#141218; --paper-raised:#211f26; --paper-sunk:#2b2930;
+  --ink:#e6e0e9; --ink-soft:#cac4d0; --ink-faint:#938f99;
+  --rule:#49454f; --rule-strong:#938f99;
+  --signal:#d0bcff; --signal-hover:#eaddff; --signal-ink:#381e72;
+  --accent:#ccc2dc;
+  --ok:#8bd8a0; --ok-bg:#1c3a25; --warn:#f3c06b; --warn-bg:#3b2d14; --bad:#f2b8b5; --bad-bg:#4a1f1b;
+}
+:root[data-theme="liquid-glass"]{
+  color-scheme:light;
+  --paper:#f5f5f7; --paper-raised:#ffffff; --paper-sunk:#e8e8ee;
+  --ink:#1d1d1f; --ink-soft:#4f4f56; --ink-faint:#7c7c85;
+  --rule:rgba(60,60,67,.18); --rule-strong:rgba(60,60,67,.34);
+  --signal:#007aff; --signal-hover:#0066d6; --signal-ink:#ffffff;
+  --accent:#5856d6;
+  --ok:#248a3d; --ok-bg:rgba(52,199,89,.16); --warn:#a05a00; --warn-bg:rgba(255,204,0,.22); --bad:#d70015; --bad-bg:rgba(255,59,48,.14);
+  --font-display:-apple-system,BlinkMacSystemFont,"SF Pro Display","Helvetica Neue",system-ui,sans-serif;
+  --font-sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",system-ui,sans-serif;
+  --font-mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;
+  --radius:14px;
+  --glass-highlight:rgba(255,255,255,.75);
+  --glass-panel-shadow:0 18px 46px rgba(31,38,60,.14),inset 0 1px 0 var(--glass-highlight);
+  --glass-danger:#d70015;
+}
+:root[data-theme="liquid-glass"][data-mode="dark"]{
+  color-scheme:dark;
+  --paper:#080b14; --paper-raised:#1a1f32; --paper-sunk:#242b44;
+  --ink:#f5f5f7; --ink-soft:#c9c9d4; --ink-faint:#9494a3;
+  --rule:rgba(255,255,255,.16); --rule-strong:rgba(255,255,255,.34);
+  --signal:#0a84ff; --signal-hover:#409cff; --signal-ink:#ffffff;
+  --accent:#64d2ff;
+  --ok:#30d158; --ok-bg:rgba(48,209,88,.16); --warn:#ffd60a; --warn-bg:rgba(255,214,10,.16); --bad:#ff453a; --bad-bg:rgba(255,69,58,.18);
+  --glass-highlight:rgba(255,255,255,.16);
+  --glass-panel-shadow:0 20px 50px rgba(0,0,0,.32),inset 0 1px 0 var(--glass-highlight);
+  --glass-danger:#ff8a80;
+}
+*{box-sizing:border-box}
+html,body{overflow-x:clip}
+html{height:100%}
+body{margin:0;min-height:100%;font:15px/1.55 var(--font-sans);background:var(--paper);color:var(--ink)}
+.login-shell{max-width:1060px;margin:0 auto;padding:56px 24px;min-height:100vh;display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr);gap:56px;align-items:center}
+.login-intro .brand{display:flex;align-items:center;gap:12px;margin-bottom:44px}
+.mark{display:grid;place-items:center;width:38px;height:38px;border:1px solid var(--rule-strong);border-radius:var(--radius);font:600 13px/1 var(--font-mono);color:var(--ink)}
+.wordmark{font-family:var(--font-display);font-size:20px;font-weight:600;color:var(--ink)}
+.login-headline{font-family:var(--font-display);font-weight:600;font-size:clamp(34px,5vw,58px);line-height:1.04;margin:0 0 20px;overflow-wrap:break-word;max-width:12ch}
+.login-copy{max-width:42ch;color:var(--ink-soft);margin:0 0 34px;font-size:15.5px}
+.login-foot{display:flex;gap:18px;flex-wrap:wrap;color:var(--ink-faint);font-size:12.5px;margin:0}
+.login-panel{position:relative;min-width:0}
+.login-glass{background:var(--paper-raised);border:1px solid var(--rule-strong);border-radius:var(--radius);padding:30px 28px 28px}
+.login-title{font-family:var(--font-display);font-size:26px;font-weight:600;margin:0 0 6px}
+.login-hint{color:var(--ink-soft);font-size:13px;margin:0 0 20px}
+.login-error{margin:0 0 16px;padding:9px 11px;border-left:3px solid var(--bad);background:var(--bad-bg);color:var(--bad);font-size:13px}
+.login-form{display:flex;flex-direction:column;gap:14px}
+.field{display:flex;flex-direction:column;gap:5px;font-size:12.5px;color:var(--ink-soft)}
+input{background:var(--paper);color:var(--ink);border:1px solid var(--rule);border-radius:var(--radius);padding:9px 11px;font:inherit;font-size:14.5px}
+input:focus-visible,.login-submit:focus-visible,.top-controls .btn:focus-visible{outline:2px solid var(--signal);outline-offset:1px}
+.btn{appearance:none;font:inherit;font-size:14px;font-weight:600;padding:9px 14px;border:1px solid var(--ink);border-radius:var(--radius);background:transparent;color:var(--ink);cursor:pointer;transition:background-color .12s,color .12s,border-color .12s}
+.btn:hover{background:var(--ink);color:var(--paper-raised)}
+.btn.primary{background:var(--signal);border-color:var(--signal);color:var(--signal-ink)}
+.btn.primary:hover{background:var(--signal-hover);border-color:var(--signal-hover)}
+.login-submit{margin-top:6px;padding:10px 14px}
+@media (max-width:860px){
+  .login-shell{grid-template-columns:minmax(0,1fr);gap:32px;padding:32px 18px 48px;align-items:start}
+  .login-intro .brand{margin-bottom:22px}
+  .login-headline{max-width:16ch}
+}
+.btn.small{padding:4px 9px;font-size:12px}
+.btn.icon-btn{padding:0;width:32px;height:32px;display:inline-flex;align-items:center;justify-content:center}
+.btn.icon-btn svg{width:17px;height:17px;display:block}
+.btn:active:not(:disabled){transform:translateY(1px)}
+.top-controls{position:fixed;top:14px;right:16px;z-index:5;display:flex;gap:8px}
+@keyframes rise-in{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.login-intro,.login-panel{animation:rise-in .35s cubic-bezier(.2,.7,.2,1) both}
+.login-panel{animation-delay:.06s}
+/* Material Design 3 (light + dark modes) */
+:root[data-theme="material"] .login-glass{border:0;border-radius:28px;box-shadow:0 8px 28px rgba(0,0,0,.22)}
+:root[data-theme="material"] .login-headline,:root[data-theme="material"] .login-title{font-weight:500;letter-spacing:-.01em}
+:root[data-theme="material"] input{border-radius:8px;border-color:var(--rule-strong);background:var(--paper)}
+:root[data-theme="material"] .btn{border-radius:999px;padding:10px 18px;border-color:var(--rule-strong)}
+:root[data-theme="material"] .btn.primary{border-color:transparent}
+:root[data-theme="material"] .btn.icon-btn{padding:0;width:32px;height:32px;border-radius:50%;border-color:transparent;background:transparent;color:var(--ink-soft)}
+:root[data-theme="material"] .btn.icon-btn:hover{background:var(--paper-sunk);color:var(--ink)}
+:root[data-theme="material"] .login-submit{padding:10px 18px}
+/* Gruvbox (light + dark modes) */
+:root[data-theme="gruvbox"] .login-headline,:root[data-theme="gruvbox"] .login-title{font-family:var(--font-display);font-weight:600}
+:root[data-theme="gruvbox"] .login-glass{box-shadow:4px 4px 0 rgba(0,0,0,.22)}
+:root[data-theme="gruvbox"] .btn{font-family:var(--font-display)}
+/* Liquid Glass (Apple-inspired, light + dark modes; CSS backdrop blur) */
+:root[data-theme="liquid-glass"][data-mode="light"] body{
+  background:
+    radial-gradient(1100px 750px at 8% -5%, rgba(0,122,255,.26), transparent 62%),
+    radial-gradient(950px 760px at 96% 4%, rgba(175,82,222,.2), transparent 60%),
+    radial-gradient(850px 700px at 48% 108%, rgba(255,55,95,.14), transparent 62%),
+    var(--paper);
+  background-attachment:fixed;
+  color:var(--ink);
+}
+:root[data-theme="liquid-glass"][data-mode="dark"] body{
+  background:
+    radial-gradient(1100px 750px at 8% -5%, rgba(10,132,255,.58), transparent 62%),
+    radial-gradient(950px 760px at 96% 4%, rgba(191,90,242,.5), transparent 60%),
+    radial-gradient(850px 700px at 48% 108%, rgba(255,55,95,.34), transparent 62%),
+    var(--paper);
+  background-attachment:fixed;
+  color:var(--ink);
+}
+:root[data-theme="liquid-glass"] .login-headline,:root[data-theme="liquid-glass"] .login-title{font-weight:700;letter-spacing:-.025em}
+:root[data-theme="liquid-glass"] .mark{border-color:color-mix(in srgb,var(--ink) 22%,transparent);border-radius:12px;background:color-mix(in srgb,var(--paper-raised) 36%,transparent);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px)}
+:root[data-theme="liquid-glass"] .login-panel{position:relative}
+:root[data-theme="liquid-glass"] .login-glass{position:relative;z-index:1;border-radius:26px;background:var(--paper-raised);background:color-mix(in srgb,var(--paper-raised) 58%,transparent);border:1px solid color-mix(in srgb,var(--ink) 16%,transparent);box-shadow:var(--glass-panel-shadow);-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px)}
+:root[data-theme="liquid-glass"] .login-copy{color:var(--ink-soft)}
+:root[data-theme="liquid-glass"] .login-foot{color:var(--ink-faint)}
+:root[data-theme="liquid-glass"] input{background:color-mix(in srgb,var(--paper) 42%,transparent);border-color:color-mix(in srgb,var(--ink) 16%,transparent);border-radius:12px;color:var(--ink)}
+:root[data-theme="liquid-glass"] input::placeholder{color:var(--ink-faint)}
+:root[data-theme="liquid-glass"] .btn{border-radius:999px;border-color:color-mix(in srgb,var(--ink) 18%,transparent);background:color-mix(in srgb,var(--paper-raised) 42%,transparent);color:var(--ink);padding:10px 18px}
+:root[data-theme="liquid-glass"] .btn:hover{background:color-mix(in srgb,var(--ink) 14%,transparent);border-color:color-mix(in srgb,var(--ink) 28%,transparent);color:var(--ink)}
+:root[data-theme="liquid-glass"] .btn.primary{background:var(--signal);border-color:transparent;color:var(--signal-ink);box-shadow:0 6px 18px color-mix(in srgb,var(--signal) 38%,transparent)}
+:root[data-theme="liquid-glass"] .btn.primary:hover{background:var(--signal-hover);border-color:transparent;color:var(--signal-ink)}
+:root[data-theme="liquid-glass"] .btn.icon-btn{padding:0;width:34px;height:34px;border-radius:50%;border-color:color-mix(in srgb,var(--ink) 16%,transparent);background:color-mix(in srgb,var(--paper-raised) 36%,transparent);color:var(--ink)}
+:root[data-theme="liquid-glass"] .btn.icon-btn:hover{background:color-mix(in srgb,var(--ink) 14%,transparent);border-color:color-mix(in srgb,var(--ink) 28%,transparent);color:var(--ink)}
+:root[data-theme="liquid-glass"] .login-error{border-left:0;border:1px solid color-mix(in srgb,var(--bad) 35%,transparent);border-radius:12px}
+@media (prefers-reduced-transparency:reduce){
+  :root[data-theme="liquid-glass"] body{background:var(--paper)}
+  :root[data-theme="liquid-glass"] .login-glass{background:var(--paper-raised);-webkit-backdrop-filter:none;backdrop-filter:none}
+  :root[data-theme="liquid-glass"] .mark{background:var(--paper-raised);-webkit-backdrop-filter:none;backdrop-filter:none}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+</style>
+<script>
+(function () {
+try {
+  var mode = localStorage.getItem("mr-mode");
+  var theme = localStorage.getItem("mr-theme");
+  var validMode = mode === "auto" || mode === "light" || mode === "dark";
+  if (!validMode) {
+    var legacy = { auto: ["auto","classic"], light: ["light","classic"], dark: ["dark","classic"], gruvbox: ["dark","gruvbox"], "liquid-glass": ["dark","liquid-glass"], "liquid-glass-light": ["light","liquid-glass"], material: ["light","material"], "material-dark": ["dark","material"] };
+    if (legacy[theme]) { mode = legacy[theme][0]; theme = legacy[theme][1]; }
+    else if (typeof theme === "string" && theme.indexOf("custom:") === 0) { mode = "auto"; }
+    else { mode = "auto"; theme = "classic"; }
+    try { localStorage.setItem("mr-mode", mode); localStorage.setItem("mr-theme", theme); } catch (e2) {}
+  }
+  if (theme !== "classic" && theme !== "gruvbox" && theme !== "liquid-glass" && theme !== "material" && !(typeof theme === "string" && theme.indexOf("custom:") === 0)) theme = "classic";
+  var dataTheme = theme;
+  if (typeof theme === "string" && theme.indexOf("custom:") === 0) {
+    var list = JSON.parse(localStorage.getItem("mr-custom-themes") || "[]");
+    var hit = Array.isArray(list) && list.find(function (x) { return x && "custom:" + x.id === theme; });
+    var baseMap = { classic: "classic", light: "classic", dark: "classic", gruvbox: "gruvbox", material: "material", "material-dark": "material", "liquid-glass": "liquid-glass", "liquid-glass-light": "liquid-glass" };
+    if (hit) dataTheme = baseMap[hit.base] || "classic";
+    else { theme = "classic"; dataTheme = "classic"; }
+  }
+  var eff = mode === "auto" ? (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : mode;
+  document.documentElement.dataset.theme = dataTheme;
+  document.documentElement.dataset.mode = eff;
+} catch (e) {
+  document.documentElement.dataset.theme = "classic";
+  document.documentElement.dataset.mode = "light";
+}
+})();
+</script>
+</head>
+<body>
+<div class="top-controls">
+  <button type="button" class="btn small icon-btn" id="modeBtn" title="Appearance: Auto (click to switch)" aria-label="Appearance: Auto (click to switch)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></button>
+  <button type="button" class="btn small icon-btn" id="themeBtn" title="Theme: Classic (click to switch)" aria-label="Theme: Classic (click to switch)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></button>
+</div>
+<main class="login-shell">
+  <section class="login-intro" aria-labelledby="loginHeadline">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">MR</span>
+      <span class="wordmark">Model Router</span>
+    </div>
+    <h1 class="login-headline" id="loginHeadline">One key for every provider.</h1>
+    <p class="login-copy">Pool your provider API keys behind a single OpenAI-compatible endpoint. This console manages keys, models and usage on this machine.</p>
+    <p class="login-foot"><span>Local instance</span><span>Self-hosted</span><span>Secrets encrypted at rest</span></p>
+  </section>
+  <section class="login-panel" aria-labelledby="loginTitle">
+    <div class="login-glass">
+      <h2 class="login-title" id="loginTitle">Sign in</h2>
+      <p class="login-hint">Use the admin password or a stored account.</p>
+      <!--LOGIN_ERROR-->
+      <form class="login-form" method="post" action="/login">
+        <label class="field">Username
+          <input name="username" id="username" type="text" value="<!--LOGIN_USER-->" autocomplete="username" autocapitalize="off" spellcheck="false" required autofocus>
+        </label>
+        <label class="field">Password
+          <input name="password" id="password" type="password" autocomplete="current-password" required>
+        </label>
+        <button class="btn primary login-submit" type="submit">Sign in</button>
+      </form>
+    </div>
+  </section>
+</main>
+<script>
+(function () {
+  var MODE_IDS = ["auto", "light", "dark"];
+  var THEME_IDS = ["classic", "gruvbox", "liquid-glass", "material"];
+  var CUSTOM_STYLES = THEME_IDS;
+  var LEGACY_BASE = { light: "classic", dark: "classic", gruvbox: "gruvbox", material: "material", "material-dark": "material", "liquid-glass": "liquid-glass", "liquid-glass-light": "liquid-glass" };
+  var THEME_ICONS = {
+    classic: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>',
+    gruvbox: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 10l3 2-3 2M12 14h5"/></svg>',
+    "liquid-glass": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3c3.2 4 6 7.2 6 10.4A6 6 0 0 1 6 13.4C6 10.2 8.8 7 12 3z"/><path d="M9.5 14.2a2.6 2.6 0 0 0 2.5 2.3"/></svg>',
+    material: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 12l9 5 9-5"/><path d="M3 16l9 5 9-5"/></svg>',
+    custom: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18h1.5a1.5 1.5 0 0 0 0-3H12a2 2 0 0 1 0-4h3.5A4.5 4.5 0 0 0 20 9.5C20 5.8 16.4 3 12 3z"/><circle cx="7.5" cy="10.5" r="1"/><circle cx="11" cy="7.5" r="1"/><circle cx="15.5" cy="9" r="1"/></svg>'
+  };
+  var MODE_ICONS = {
+    auto: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>',
+    light: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>',
+    dark: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>'
+  };
+  var CUSTOM_KEY = "mr-custom-themes", TOKEN_KEYS = ["paper", "raised", "ink", "signal", "rule", "accent"];
+  var DERIVED = ["--paper", "--paper-raised", "--paper-sunk", "--ink", "--ink-soft", "--ink-faint", "--rule", "--rule-strong", "--signal", "--signal-hover", "--signal-ink", "--accent"];
+  function normalizeHex(v) {
+    if (typeof v !== "string") return "";
+    var s = v.trim().toLowerCase();
+    if (/^#[0-9a-f]{6}$/.test(s)) return s;
+    if (/^#[0-9a-f]{3}$/.test(s)) return "#" + s[1] + s[1] + s[2] + s[2] + s[3] + s[3];
+    return "";
+  }
+  function parseHex(hex) {
+    var s = normalizeHex(hex);
+    if (!s) return null;
+    return [parseInt(s.slice(1, 3), 16), parseInt(s.slice(3, 5), 16), parseInt(s.slice(5, 7), 16)];
+  }
+  function toHex(r, g, b) {
+    function c(n) { return Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0"); }
+    return "#" + c(r) + c(g) + c(b);
+  }
+  function mixHex(a, b, t) {
+    var pa = parseHex(a), pb = parseHex(b);
+    if (!pa || !pb) return a;
+    return toHex(pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t, pa[2] + (pb[2] - pa[2]) * t);
+  }
+  function luminance(hex) {
+    var p = parseHex(hex);
+    if (!p) return 0;
+    return (0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]) / 255;
+  }
+  function parseSet(obj) {
+    if (!obj || typeof obj !== "object") return null;
+    var out = {};
+    for (var i = 0; i < TOKEN_KEYS.length; i++) {
+      var h = normalizeHex(obj[TOKEN_KEYS[i]]);
+      if (!h) return null;
+      out[TOKEN_KEYS[i]] = h;
+    }
+    return out;
+  }
+  function loadCustom() {
+    try {
+      var raw = JSON.parse(localStorage.getItem(CUSTOM_KEY) || "[]");
+      if (!Array.isArray(raw)) return [];
+      var out = [];
+      for (var i = 0; i < raw.length; i++) {
+        var it = raw[i];
+        if (!it || typeof it !== "object") continue;
+        var id = String(it.id || ""), name = String(it.name || "").trim(), base = String(it.base || "");
+        if (LEGACY_BASE[base]) base = LEGACY_BASE[base];
+        if (!/^[a-z0-9_-]{1,40}$/i.test(id) || !name || name.length > 40 || CUSTOM_STYLES.indexOf(base) < 0) continue;
+        var light = null, dark = null;
+        if (it.tokens && it.tokens.light && it.tokens.dark) { light = parseSet(it.tokens.light); dark = parseSet(it.tokens.dark); }
+        else if (it.tokens) { light = parseSet(it.tokens); dark = parseSet(it.tokens); }
+        if (!light || !dark) continue;
+        out.push({ id: id, name: name, base: base, tokens: { light: light, dark: dark } });
+      }
+      return out;
+    } catch (e) { return []; }
+  }
+  var custom = loadCustom();
+  function resolve(value) {
+    if (typeof value === "string" && value.indexOf("custom:") === 0) {
+      var id = value.slice(7);
+      for (var i = 0; i < custom.length; i++) {
+        if (custom[i].id === id) return { id: value, name: custom[i].name, base: custom[i].base, custom: true, tokens: custom[i].tokens };
+      }
+    }
+    for (var j = 0; j < THEME_IDS.length; j++) {
+      if (THEME_IDS[j] === value) return { id: value, name: value === "material" ? "Material 3" : value === "liquid-glass" ? "Liquid Glass" : value === "gruvbox" ? "Gruvbox" : "Classic", base: value, custom: false };
+    }
+    return { id: "classic", name: "Classic", base: "classic", custom: false };
+  }
+  var mode = "auto", theme = "classic";
+  try {
+    var savedMode = localStorage.getItem("mr-mode");
+    var savedTheme = localStorage.getItem("mr-theme");
+    if (savedMode === "auto" || savedMode === "light" || savedMode === "dark") mode = savedMode;
+    if (savedTheme && (CUSTOM_STYLES.indexOf(savedTheme) >= 0 || savedTheme.indexOf("custom:") === 0)) theme = resolve(savedTheme).id;
+  } catch (e) {}
+  var modeBtn = document.getElementById("modeBtn"), themeBtn = document.getElementById("themeBtn");
+  function effectiveMode() {
+    if (mode !== "auto") return mode;
+    return (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) ? "dark" : "light";
+  }
+  function clearVars(root) { for (var i = 0; i < DERIVED.length; i++) root.style.removeProperty(DERIVED[i]); }
+  function applyVars(root, tokens) {
+    var dark = luminance(tokens.paper) < 0.45;
+    var vars = {
+      "--paper": tokens.paper,
+      "--paper-raised": tokens.raised,
+      "--paper-sunk": mixHex(tokens.raised, tokens.ink, dark ? 0.10 : 0.08),
+      "--ink": tokens.ink,
+      "--ink-soft": mixHex(tokens.ink, tokens.paper, 0.30),
+      "--ink-faint": mixHex(tokens.ink, tokens.paper, 0.48),
+      "--rule": tokens.rule,
+      "--rule-strong": mixHex(tokens.ink, tokens.paper, 0.22),
+      "--signal": tokens.signal,
+      "--signal-hover": mixHex(tokens.signal, dark ? "#ffffff" : "#000000", 0.14),
+      "--signal-ink": luminance(tokens.signal) > 0.55 ? "#17130f" : "#ffffff",
+      "--accent": tokens.accent
+    };
+    for (var k in vars) root.style.setProperty(k, vars[k]);
+  }
+  function applyAppearance(persist) {
+    var def = resolve(theme), eff = effectiveMode();
+    var root = document.documentElement;
+    clearVars(root);
+    root.dataset.theme = def.base;
+    root.dataset.mode = eff;
+    if (def.custom) applyVars(root, def.tokens[eff]);
+    var iconKey = def.custom ? "custom" : def.id;
+    themeBtn.innerHTML = THEME_ICONS[iconKey] || THEME_ICONS.classic;
+    themeBtn.title = "Theme: " + def.name + " (click to switch)";
+    themeBtn.setAttribute("aria-label", "Theme: " + def.name + " (click to switch)");
+    modeBtn.innerHTML = MODE_ICONS[mode] || MODE_ICONS.auto;
+    var modeLabel = mode.charAt(0).toUpperCase() + mode.slice(1);
+    modeBtn.title = "Appearance: " + modeLabel + " (click to switch)";
+    modeBtn.setAttribute("aria-label", "Appearance: " + modeLabel + " (click to switch)");
+    if (persist) {
+      try { localStorage.setItem("mr-mode", mode); localStorage.setItem("mr-theme", def.id); } catch (e) {}
+    }
+  }
+  themeBtn.addEventListener("click", function () {
+    var ids = THEME_IDS.concat(custom.map(function (c) { return "custom:" + c.id; }));
+    var i = ids.indexOf(theme);
+    theme = ids[(i + 1) % ids.length];
+    applyAppearance(true);
+  });
+  modeBtn.addEventListener("click", function () {
+    mode = MODE_IDS[(MODE_IDS.indexOf(mode) + 1) % MODE_IDS.length];
+    applyAppearance(true);
+  });
+  applyAppearance(false);
+  if (window.matchMedia) {
+    var darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+    if (darkQuery.addEventListener) darkQuery.addEventListener("change", function () { if (mode === "auto") applyAppearance(false); });
+  }
+})();
+</script>
+</body>
+</html>
