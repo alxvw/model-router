@@ -541,6 +541,9 @@ func (s *Server) anthropicStream(w http.ResponseWriter, r *http.Request, bodyMap
 				s.recordChatEvent(start, canon, auto, "ok", a, u, routerID)
 				return
 			}
+			if r.Context().Err() != nil {
+				return // client canceled: never punish healthy keys
+			}
 			if failStatus != "" {
 				s.store.RecordAttempt(a.Snap.ID, false, failStatus, cooldown, lat, 0, errMsg)
 			}

@@ -13,7 +13,7 @@ make build        # native binary ./modelrouter
 make armv7 / arm64 # cross-compile ARM Linux binaries
 go test ./...     # fake-upstream tests (add tests here for new behavior)
 go test -race ./... && go vet ./... && gofmt -w .
-./modelrouter      # http://<LAN-IP>:8471 (printed at startup)
+./modelrouter      # http://127.0.0.1:8471 by default (prints the URL)
 ```
 
 Go 1.23+. Docker: `Dockerfile` (scratch + static binary, port 8471; copies all
@@ -66,7 +66,7 @@ attribution; both files are embedded and served at `/license` and
 - **Concurrency:** Store keeps transient `active`/`activeModel` maps
   (`BeginAttempt`/`EndAttempt` in `tryOnce` and `tryStream`); `planAutoAttempts`
   subtracts 8 per active model from `modelAutoRank`, and `candidatesFor` sorts
-  idle keys before TPS. Transports allow 256 idle / 64 per host, HTTP/2,
+  idle keys before TPS. Transports allow 64 idle / 16 per host, HTTP/2,
   GCPercent 100 / 128 MB soft heap limit. Short (<10m) recovery (probe, request
   or verify) sets `SkipVerifyUntil = now+10m`; `resumeUnverified` skips keys
   until then. `LoadStore` stream-decodes `data.json`; `Flush` serializes via
@@ -226,13 +226,16 @@ attribution; both files are embedded and served at `/license` and
   never prompts or responses.
 - **Accounts:** UI login only (separate from `/v1` router keys). Roles:
   admin (all incl. accounts) and operator (keys/providers, Playground, MCP
-  write tools); the viewer role was removed — legacy `viewer` accounts and
-  sessions migrate to `operator` in `LoadStore`; enforced centrally in
-  `handleAPI`/`callMCPTool`. Bootstrap admin = `ADMIN_PASSWORD` env or
-  generated-on-run password printed to the terminal (always exists, any
-  username accepted — legacy). The fully-open fallback when
-  `cfg.AdminPassword == ""` exists only for tests/embedders; `loadConfig()`
-  always sets one in production.
+  write tools); the viewer role was removed — legacy `viewer`/invalid accounts
+  are disabled and their sessions dropped in `LoadStore` (fail closed) instead
+  of gaining operator access; enforced centrally in `handleAPI`/`callMCPTool`.
+  Bootstrap admin = `ADMIN_PASSWORD` env or generated-on-run password written
+  to `<data dir>/bootstrap-password.txt` (0600, not logged; always exists, any
+  username accepted — legacy). Bootstrap sessions store a hash fingerprint of
+  the current `ADMIN_PASSWORD` and are invalidated when it changes. The
+  fully-open fallback requires explicit `cfg.OpenAdmin` (tests/embedders only);
+  `loadConfig()` never sets it and `main()` aborts if password generation
+  fails.
 
 ## Security invariants (do not break)
 
@@ -244,18 +247,39 @@ attribution; both files are embedded and served at `/license` and
   `testModelAccess`, `tryOnce`, `tryStream`) sets `Authorization: Bearer` only
   when the secret is non-empty, `toUpstreamJSON` reports `no API key`, and
   `AddUpstream` skips the duplicate-secret check for empty secrets.
-- Router keys: SHA-256 hash only; full key shown once at creation. Browser
-  session tokens are likewise stored only as SHA-256 hashes (`sessions` in
-  `data.json`), so logins survive restarts until expiry or sign-out.
-- Account passwords: salted iterated SHA-256 (100k rounds), never returned.
+- Router keys: SHA-256 hash only; full key shown once at creation. Request
+  limits are reserved atomically in `ReserveRouter` on authentication.
+  `/v1/*` fails closed while `routerCount() == 0` unless explicit
+  `ALLOW_OPEN_V1=1` opt-in. Browser session tokens are stored only as SHA-256
+  hashes (`sessions` in `data.json`), survive restarts until expiry/sign-out,
+  and bootstrap sessions are bound to the `ADMIN_PASSWORD` fingerprint.
+  Disabling an account or importing config clears sessions.
+- Account passwords: PBKDF2-HMAC-SHA256 (210k iterations) for new/reset
+  accounts; legacy salted iterated SHA-256 (100k) still verifies, never
+  returned. Login/Basic checks are throttled (per IP/user) with dummy
+  derivations for unknown/disabled usernames.
+- Transport/CSRF: default `HOST=127.0.0.1`; `HOST=0.0.0.0` is explicit. Cookies
+  are `HttpOnly`, `SameSite=Strict`, `Secure` when TLS/`COOKIE_SECURE=1`.
+  Mutations require same-origin `Origin`/`Sec-Fetch-Site` and JSON
+  `Content-Type`; Host must match `ALLOWED_HOSTS`/bind address; JSON responses
+  are `no-store`/`nosniff`; HTML has CSP `frame-ancestors 'none'`,
+  `X-Frame-Options: DENY`, `Permissions-Policy`; HSTS when TLS/secure cookies
+  are active. Optional `TLS_CERT`/`TLS_KEY` enables HTTPS.
+- Upstream SSRF: `validBaseURL` rejects credentials/query/fragment; upstream
+  dialer blocks loopback/private/link-local/metadata IPs unless
+  `ALLOW_PRIVATE_UPSTREAMS=1`; redirects limited to same host+scheme; dial/TLS/
+  header timeouts and response-header size cap. Stored error text redacts the
+  key secret and truncates input; short `last4` never returns a whole secret.
 - Usage `Event`s never store prompts/responses. Error shapes must match the
   client API (OpenAI / Anthropic / SystemOne) — see `writeErr`,
   `writeAnthropicErr`, `writeSystemOneErr`, `authenticateFmt`.
 - Configuration backups (`/api/config/export|import`, admin only, Settings
-  page) are password-encrypted JSON (AES-256-GCM with a salted iterated
-  SHA-256 key). Payload includes provider secrets (re-encrypted under the
-  target instance's master key on import), router key hashes, account password
-  hashes and hidden models; excludes request events and sessions.
+  page) are password-encrypted JSON (AES-256-GCM with a PBKDF2-HMAC-SHA256 key,
+  version 2; legacy v1 SHA-256 backups still decrypt; password min 12 chars).
+  Payload includes provider secrets (re-encrypted under the target instance's
+  master key on import), router key hashes, account password hashes and hidden
+  models; excludes request events and sessions; import clears all sessions and
+  rejects invalid roles/invalid KDF metadata.
 - Writes are throttled: the background flusher runs every `FLUSH_INTERVAL`
   (default 15m) and only writes when dirty; key/account/provider/config CRUD
   and startup migrations call `Flush()` synchronously, and graceful shutdown
@@ -264,10 +288,12 @@ attribution; both files are embedded and served at `/license` and
 
 ## Config (env)
 
-`HOST` (default `0.0.0.0`), `PORT` (default `8471`), `DATA_DIR`/`DATA_FILE`,
-`MODELROUTER_MASTER_KEY`, `ADMIN_PASSWORD` (unset = generated per run, printed),
-`PROBE_INTERVAL` (5m), `PROBE_TIMEOUT` (10s), `UPSTREAM_TIMEOUT` (120s),
-`FLUSH_INTERVAL` (15m).
+`HOST` (default `127.0.0.1`), `PORT` (default `8471`), `DATA_DIR`/`DATA_FILE`,
+`MODELROUTER_MASTER_KEY`, `ADMIN_PASSWORD` (unset = generated per run, written
+to `<data dir>/bootstrap-password.txt` 0600), `ALLOW_OPEN_V1`,
+`ALLOW_PRIVATE_UPSTREAMS`, `ALLOWED_HOSTS`, `COOKIE_SECURE`,
+`TLS_CERT`/`TLS_KEY`, `PROBE_INTERVAL` (5m), `PROBE_TIMEOUT` (10s),
+`UPSTREAM_TIMEOUT` (120s), `FLUSH_INTERVAL` (15m).
 
 ## Conventions
 

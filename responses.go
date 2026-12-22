@@ -409,6 +409,9 @@ func (s *Server) responsesStream(w http.ResponseWriter, r *http.Request, bodyMap
 				s.recordChatEvent(start, canon, auto, "ok", a, u, routerID)
 				return
 			}
+			if r.Context().Err() != nil {
+				return // client canceled: never punish healthy keys
+			}
 			if failStatus != "" {
 				s.store.RecordAttempt(a.Snap.ID, false, failStatus, cooldown, lat, 0, errMsg)
 			}
@@ -743,6 +746,10 @@ func (s *Server) embeddingsAPI(w http.ResponseWriter, r *http.Request, rk *Route
 	out := respBytes
 	var respMap map[string]json.RawMessage
 	if json.Unmarshal(respBytes, &respMap) == nil {
+		if respMap == nil {
+			writeErr(w, 502, "upstream returned an invalid JSON object", "all_providers_failed")
+			return
+		}
 		mb, _ := json.Marshal(responsesDisplay(auto, canon))
 		respMap["model"] = mb
 		if b2, err := json.Marshal(respMap); err == nil {

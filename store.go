@@ -349,6 +349,7 @@ type Account struct {
 	Salt       string `json:"salt"`
 	PassHash   string `json:"pass_hash"`
 	Iterations int    `json:"iterations"`
+	KDF        string `json:"kdf,omitempty"` // empty/"sha256-iter" = legacy, "pbkdf2-sha256" = current
 	Enabled    bool   `json:"enabled"`
 	CreatedAt  int64  `json:"created_at"`
 }
@@ -371,13 +372,14 @@ type Event struct {
 // SessionRecord persists a browser login across restarts. Only the SHA-256
 // hash of the cookie token is stored, never the token itself.
 type SessionRecord struct {
-	TokenHash string `json:"token_hash"`
-	ID        string `json:"id,omitempty"`
-	Username  string `json:"username"`
-	Role      string `json:"role"`
-	Bootstrap bool   `json:"bootstrap,omitempty"`
-	CreatedAt int64  `json:"created_at"`
-	ExpiresAt int64  `json:"expires_at"`
+	TokenHash     string `json:"token_hash"`
+	ID            string `json:"id,omitempty"`
+	Username      string `json:"username"`
+	Role          string `json:"role"`
+	Bootstrap     bool   `json:"bootstrap,omitempty"`
+	BootstrapHash string `json:"bootstrap_hash,omitempty"`
+	CreatedAt     int64  `json:"created_at"`
+	ExpiresAt     int64  `json:"expires_at"`
 }
 
 type storeFile struct {
@@ -593,15 +595,28 @@ func (s *Store) ImportConfig(data []byte) error {
 		if accountIDs[cp.ID] || usernames[strings.ToLower(cp.Username)] {
 			return fmt.Errorf("duplicate account %q", cp.Username)
 		}
-		if cp.Role == "viewer" {
-			cp.Role = "operator"
-		}
 		if !validRole(cp.Role) {
 			return fmt.Errorf("account %q has an invalid role", cp.Username)
 		}
 		salt, err := hex.DecodeString(cp.Salt)
-		if err != nil || len(salt) == 0 || cp.Iterations <= 0 || cp.Iterations > 10_000_000 {
+		if err != nil || len(salt) == 0 || len(salt) > 64 || cp.Iterations <= 0 || cp.Iterations > accountIterationsMax {
 			return fmt.Errorf("account %q has invalid password metadata", cp.Username)
+		}
+		switch cp.KDF {
+		case "":
+			if cp.Iterations > 200000 {
+				return fmt.Errorf("account %q has invalid password metadata", cp.Username)
+			}
+		case accountKDFLegacy:
+			if cp.Iterations > 200000 {
+				return fmt.Errorf("account %q has invalid password metadata", cp.Username)
+			}
+		case accountKDFPBKDF2:
+			if cp.Iterations < 100000 {
+				return fmt.Errorf("account %q has invalid password metadata", cp.Username)
+			}
+		default:
+			return fmt.Errorf("account %q has an unsupported password KDF", cp.Username)
 		}
 		passHash, err := hex.DecodeString(cp.PassHash)
 		if err != nil || len(passHash) != 32 {
@@ -623,10 +638,6 @@ func (s *Store) ImportConfig(data []byte) error {
 	if len(hidden) == 0 {
 		hidden = nil
 	}
-	accountsByID := make(map[string]*Account, len(accounts))
-	for _, a := range accounts {
-		accountsByID[a.ID] = a
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.data.CustomProviders = cps
@@ -634,22 +645,7 @@ func (s *Store) ImportConfig(data []byte) error {
 	s.data.Routers = routers
 	s.data.Accounts = accounts
 	s.data.HiddenModels = hidden
-	kept := s.data.Sessions[:0]
-	for _, sess := range s.data.Sessions {
-		if sess == nil {
-			continue
-		}
-		if sess.Bootstrap {
-			kept = append(kept, sess)
-			continue
-		}
-		if acct, ok := accountsByID[sess.ID]; ok && acct.Enabled {
-			kept = append(kept, sess)
-		}
-	}
-	if len(kept) != len(s.data.Sessions) {
-		s.data.Sessions = kept
-	}
+	s.data.Sessions = nil // invalidate all logins after replacing configuration
 	s.dirty = true
 	s.indexStale = true
 	return nil
@@ -767,6 +763,15 @@ func LoadStore(path string, masterKey []byte) (*Store, error) {
 		return nil, err
 	}
 	defer f.Close()
+	if fi, err := f.Stat(); err != nil {
+		return nil, err
+	} else if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("data file %s is not a regular file", path)
+	} else if fi.Mode().Perm()&0o077 != 0 {
+		if err := os.Chmod(path, 0o600); err != nil {
+			return nil, fmt.Errorf("secure data file %s: %w", path, err)
+		}
+	}
 	dec := json.NewDecoder(bufio.NewReaderSize(f, 32<<10))
 	if err := dec.Decode(&s.data); err != nil {
 		if errors.Is(err, io.EOF) {
@@ -797,11 +802,31 @@ func LoadStore(path string, masterKey []byte) (*Store, error) {
 			k.Status = "unknown"
 		}
 	}
-	// The viewer role was removed: legacy accounts (and their sessions) with
-	// role "viewer" are migrated to operator so they keep working.
+	// The viewer role was removed: legacy accounts with role "viewer" or any
+	// invalid role fail closed (disabled) instead of silently gaining operator
+	// write access; their old sessions are dropped below.
 	for _, a := range s.data.Accounts {
+		if a == nil {
+			continue
+		}
 		if a.Role == "viewer" || !validRole(a.Role) {
 			a.Role = "operator"
+			a.Enabled = false
+			s.dirty = true
+		}
+	}
+	// Fail loudly if a stored secret cannot be decrypted with the current key
+	// instead of silently treating the key as keyless.
+	for _, k := range s.data.Upstream {
+		if k == nil || k.SecretEnc == "" {
+			continue
+		}
+		plain, err := decryptSecret(masterKey, k.SecretEnc)
+		if err != nil {
+			return nil, fmt.Errorf("cannot decrypt provider key %s: check MODELROUTER_MASTER_KEY/master.key: %w", k.ID, err)
+		}
+		if want := last4(plain); k.Last4 != want {
+			k.Last4 = want // clear old full-short-secret masks on load
 			s.dirty = true
 		}
 	}
@@ -831,8 +856,12 @@ func LoadStore(path string, masterKey []byte) (*Store, error) {
 	}
 	kept := s.data.Sessions[:0]
 	for _, sess := range s.data.Sessions {
-		if sess.ExpiresAt > now {
-			if sess.Role == "viewer" || (sess.Role != "admin" && sess.Role != "operator") {
+		if sess == nil {
+			s.dirty = true
+			continue
+		}
+		if sess.ExpiresAt > now && (sess.Bootstrap || sess.Role == "admin" || sess.Role == "operator") {
+			if sess.Role != "admin" && sess.Role != "operator" {
 				sess.Role = "operator"
 				s.dirty = true
 			}
@@ -947,23 +976,34 @@ func (s *Store) Flush() error {
 }
 
 func writeStoreSnapshot(path string, snap *storeFile) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(dir, ".data.json-*.tmp")
 	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		cleanup()
 		return err
 	}
 	bw := bufio.NewWriterSize(f, 32<<10)
 	if err := json.NewEncoder(bw).Encode(snap); err != nil {
-		f.Close()
-		_ = os.Remove(tmp)
+		cleanup()
 		return err
 	}
 	if err := bw.Flush(); err != nil {
-		f.Close()
-		_ = os.Remove(tmp)
+		cleanup()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
 		return err
 	}
 	if err := f.Close(); err != nil {
@@ -974,7 +1014,11 @@ func writeStoreSnapshot(path string, snap *storeFile) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Chmod(path, 0o600)
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 func (s *Store) flushFailed() {
@@ -1147,16 +1191,26 @@ func keyAvailable(k *UpstreamKey, now int64) bool {
 
 // ---------- Upstream key CRUD ----------
 
-var errDuplicateProviderKey = errors.New("duplicate: this provider already has this exact key")
+var (
+	errDuplicateProviderKey = errors.New("duplicate: this provider already has this exact key")
+	errInvalidBaseURL       = errors.New("base_url must be an http(s) URL without credentials, query, or fragment")
+)
 
 func (s *Store) AddUpstream(label, provider, secret, baseURL string, tokenLimit, requestLimit int64) (*UpstreamKey, error) {
+	baseURL = strings.TrimSpace(baseURL)
+	if baseURL != "" && !validBaseURL(baseURL) {
+		return nil, errInvalidBaseURL
+	}
+	if len(label) > 120 || tokenLimit < 0 || requestLimit < 0 {
+		return nil, errors.New("invalid label or negative limit")
+	}
 	enc, err := encryptSecret(s.masterKey, secret)
 	if err != nil {
 		return nil, err
 	}
 	k := &UpstreamKey{
 		ID: newID(), Label: label, Provider: provider, SecretEnc: enc,
-		Last4: last4(secret), BaseURL: strings.TrimSpace(baseURL), Enabled: true,
+		Last4: last4(secret), BaseURL: baseURL, Enabled: true,
 		TokenLimit: tokenLimit, RequestLimit: requestLimit, Status: "unknown",
 		CreatedAt: time.Now().Unix(),
 	}
@@ -1247,6 +1301,9 @@ func (s *Store) ResetUpstreamCounters(id string) bool {
 // ---------- Router key CRUD ----------
 
 func (s *Store) AddRouter(label string, tokenLimit, requestLimit, expiresAt int64) (*RouterKey, string, error) {
+	if len(label) > 120 || tokenLimit < 0 || requestLimit < 0 || expiresAt < 0 {
+		return nil, "", errors.New("invalid label or negative limit/expiry")
+	}
 	full, err := randomToken("frk_", 32)
 	if err != nil {
 		return nil, "", err
@@ -1316,6 +1373,29 @@ func (s *Store) routerByHash(hash string) (*RouterKey, bool) {
 	return nil, false
 }
 
+// ReserveRouter atomically authenticates a router key and reserves one
+// request against its limits (prevents concurrent requests bypassing limits).
+func (s *Store) ReserveRouter(hash string, now int64) (*RouterKey, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, rk := range s.data.Routers {
+		if rk.KeyHash != hash {
+			continue
+		}
+		if !rk.Enabled {
+			return nil, "router key disabled"
+		}
+		if exceeded, msg := routerLimitExceeded(rk, now); exceeded {
+			return nil, msg
+		}
+		rk.RequestsUsed++
+		s.dirty = true
+		cp := *rk
+		return &cp, ""
+	}
+	return nil, "invalid API key"
+}
+
 func (s *Store) routerCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -1365,8 +1445,8 @@ func (s *Store) AddAccount(username, password, role string) (*Account, error) {
 	}
 	acct := &Account{
 		ID: newID(), Username: username, Role: role,
-		Salt: salt, PassHash: hashPassword(password, saltBytes, passwordIterations),
-		Iterations: passwordIterations, Enabled: true, CreatedAt: time.Now().Unix(),
+		Salt: salt, PassHash: hex.EncodeToString(pbkdf2SHA256([]byte(password), saltBytes, pbkdf2Iterations, 32)),
+		Iterations: pbkdf2Iterations, KDF: accountKDFPBKDF2, Enabled: true, CreatedAt: time.Now().Unix(),
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1424,7 +1504,7 @@ func (s *Store) AddSession(tokenHash string, p *principal, expiresAt int64) {
 	}
 	s.data.Sessions = append(pruned, &SessionRecord{
 		TokenHash: tokenHash, ID: p.ID, Username: p.Username, Role: p.Role, Bootstrap: p.Bootstrap,
-		CreatedAt: now, ExpiresAt: expiresAt,
+		BootstrapHash: p.BootstrapHash, CreatedAt: now, ExpiresAt: expiresAt,
 	})
 	s.dirty = true
 }
@@ -1514,6 +1594,9 @@ func (s *Store) SetAccountEnabled(id string, enabled bool) bool {
 	for _, a := range s.data.Accounts {
 		if a.ID == id {
 			a.Enabled = enabled
+			if !enabled {
+				s.removeAccountSessionsLocked(id)
+			}
 			s.dirty = true
 			return true
 		}
@@ -1548,8 +1631,9 @@ func (s *Store) SetAccountPassword(id, password string) bool {
 	for _, a := range s.data.Accounts {
 		if a.ID == id {
 			a.Salt = salt
-			a.PassHash = hashPassword(password, saltBytes, passwordIterations)
-			a.Iterations = passwordIterations
+			a.PassHash = hex.EncodeToString(pbkdf2SHA256([]byte(password), saltBytes, pbkdf2Iterations, 32))
+			a.Iterations = pbkdf2Iterations
+			a.KDF = accountKDFPBKDF2
 			s.removeAccountSessionsLocked(id)
 			s.dirty = true
 			return true
@@ -1691,7 +1775,7 @@ func (s *Store) NoteRateLimit(id string, cooldownSec int64, errMsg string) {
 		}
 		k.NextProbe = nextUnavailableProbe(k.DownSince, now)
 		if errMsg != "" {
-			k.LastError = truncate(errMsg, 200)
+			k.LastError = truncate(s.redactKeyErrorLocked(k, errMsg), 200)
 		}
 		s.dirty = true
 		return
@@ -1849,6 +1933,9 @@ func (s *Store) resolvedModels(id string, now int64) map[string]bool {
 }
 
 func truncate(s string, n int) string {
+	if len(s) > 4096 {
+		s = s[:4096]
+	}
 	s = strings.Join(strings.Fields(s), " ")
 	if len(s) > n {
 		return s[:n] + "…"
@@ -1867,6 +1954,18 @@ func markShortRecovery(k *UpstreamKey, now int64) {
 	} else if k.SkipVerifyUntil <= now {
 		k.SkipVerifyUntil = 0
 	}
+}
+
+// redactKeyErrorLocked removes a provider secret if an upstream error echoes
+// it, before storing or exposing LastError/ModelCheck errors.
+func (s *Store) redactKeyErrorLocked(k *UpstreamKey, msg string) string {
+	if k == nil || msg == "" {
+		return msg
+	}
+	if secret := s.decrypt(k); len(secret) >= 4 {
+		msg = strings.ReplaceAll(msg, secret, "[redacted]")
+	}
+	return msg
 }
 
 // RecordProbe stores the outcome of a GET /models probe for one key.
@@ -1905,7 +2004,7 @@ func (s *Store) RecordProbe(id string, models []string, latencyMS int64, failSta
 			s.indexStale = true
 		} else {
 			k.Status = failStatus
-			k.LastError = truncate(errMsg, 200)
+			k.LastError = truncate(s.redactKeyErrorLocked(k, errMsg), 200)
 			if cooldownSec > 0 {
 				k.CooldownUntil = now + cooldownSec
 			}
@@ -1956,7 +2055,7 @@ func (s *Store) RecordAttempt(id string, ok bool, failStatus string, cooldownSec
 			}
 			k.NextProbe = nextUnavailableProbe(k.DownSince, now)
 			if errMsg != "" {
-				k.LastError = truncate(errMsg, 200)
+				k.LastError = truncate(s.redactKeyErrorLocked(k, errMsg), 200)
 			}
 		}
 		s.dirty = true
@@ -1978,7 +2077,7 @@ func (s *Store) RecordModelCheck(id, rawModel, status, errMsg string) bool {
 			k.ModelChecks = map[string]ModelCheck{}
 		}
 		now := time.Now().Unix()
-		errStr := truncate(errMsg, 200)
+		errStr := truncate(s.redactKeyErrorLocked(k, errMsg), 200)
 		prev, existed := k.ModelChecks[rawModel]
 		// Identical non-ok outcomes are deduped; ok outcomes always refresh
 		// CheckedAt so repeated successes keep the model inside the window.
@@ -2004,6 +2103,12 @@ func (s *Store) RecordEvent(ev *Event, routerID string, totalTokens int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ev.TotalTokens = totalTokens
+	ev.Model = truncate(ev.Model, 256)
+	ev.ActualModel = truncate(ev.ActualModel, 256)
+	ev.Provider = truncate(ev.Provider, 128)
+	ev.UpstreamID = truncate(ev.UpstreamID, 128)
+	ev.RouterID = truncate(ev.RouterID, 128)
+	ev.Status = truncate(ev.Status, 32)
 	s.data.Events = append(s.data.Events, ev)
 	sz := eventJSONSize(ev)
 	s.eventSizes = append(s.eventSizes, sz)
@@ -2012,7 +2117,7 @@ func (s *Store) RecordEvent(ev *Event, routerID string, totalTokens int64) {
 	if routerID != "" {
 		for _, rk := range s.data.Routers {
 			if rk.ID == routerID {
-				rk.RequestsUsed++
+				// RequestsUsed is reserved atomically during authentication.
 				rk.TokensUsed += totalTokens
 				break
 			}

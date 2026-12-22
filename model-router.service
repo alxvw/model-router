@@ -10,13 +10,27 @@ User=modelrouter
 Group=modelrouter
 WorkingDirectory=/opt/model-router
 Environment=DATA_DIR=/var/lib/model-router
-Environment=HOST=0.0.0.0
+Environment=HOST=127.0.0.1
 Environment=PORT=8471
 EnvironmentFile=-/etc/default/model-router
 ExecStart=/usr/local/bin/modelrouter
 Restart=on-failure
 RestartSec=3
+StateDirectory=model-router
+StateDirectoryMode=0700
+UMask=0077
 NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target

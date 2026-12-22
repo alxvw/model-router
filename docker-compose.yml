@@ -3,12 +3,21 @@ services:
     image: ghcr.io/alxvw/model-router:latest
     container_name: model-router
     ports:
-      - "8471:8471"
+      - "127.0.0.1:8471:8471"
     volumes:
       - modelrouter-data:/data
     environment:
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-change-this}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env or the environment}
       MODELROUTER_MASTER_KEY: ${MODELROUTER_MASTER_KEY:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-0}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-127.0.0.1,localhost}
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
     restart: unless-stopped
 
 volumes:

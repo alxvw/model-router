@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -39,7 +40,7 @@ func tempStore(t *testing.T) (*Store, string, []byte) {
 func newApp(t *testing.T, adminPassword string) (*Server, *Store, *httptest.Server) {
 	t.Helper()
 	store, _, _ := tempStore(t)
-	srv := NewServer(Config{Host: "127.0.0.1", Port: "8471", AdminPassword: adminPassword, ProbeTimeout: 5 * time.Second, UpstreamTimeout: 5 * time.Second}, store)
+	srv := NewServer(Config{Host: "127.0.0.1", Port: "8471", AdminPassword: adminPassword, OpenAdmin: adminPassword == "", AllowOpenV1: true, AllowPrivateUpstreams: true, ProbeTimeout: 5 * time.Second, UpstreamTimeout: 5 * time.Second}, store)
 	ts := httptest.NewServer(http.HandlerFunc(srv.route))
 	t.Cleanup(ts.Close)
 	return srv, store, ts
@@ -321,12 +322,28 @@ func addKey(t *testing.T, srv *Server, store *Store, label, secret, base string)
 // ---------- slice 0: config, crypto, shell ----------
 
 func TestConfigDefaults(t *testing.T) {
-	for _, k := range []string{"HOST", "PORT", "DATA_DIR", "DATA_FILE", "ADMIN_PASSWORD", "PROBE_INTERVAL", "PROBE_TIMEOUT", "UPSTREAM_TIMEOUT", "FLUSH_INTERVAL"} {
+	for _, k := range []string{"HOST", "PORT", "DATA_DIR", "DATA_FILE", "ADMIN_PASSWORD", "PROBE_INTERVAL", "PROBE_TIMEOUT", "UPSTREAM_TIMEOUT", "FLUSH_INTERVAL", "ALLOW_OPEN_V1", "ALLOW_PRIVATE_UPSTREAMS", "ALLOWED_HOSTS", "COOKIE_SECURE", "TLS_CERT", "TLS_KEY"} {
 		t.Setenv(k, "")
 	}
 	cfg := loadConfig()
-	if cfg.Host != "0.0.0.0" || cfg.Port != "8471" {
-		t.Fatalf("host/port = %q/%q, want 0.0.0.0/8471", cfg.Host, cfg.Port)
+	if cfg.Host != "127.0.0.1" || cfg.Port != "8471" {
+		t.Fatalf("host/port = %q/%q, want 127.0.0.1/8471", cfg.Host, cfg.Port)
+	}
+	if cfg.AllowOpenV1 || cfg.OpenAdmin || cfg.AllowPrivateUpstreams || cfg.CookieSecure || cfg.TLSCert != "" || cfg.TLSKey != "" || len(cfg.AllowedHosts) != 0 {
+		t.Fatalf("secure defaults = %+v", cfg)
+	}
+	t.Setenv("ALLOW_OPEN_V1", "1")
+	t.Setenv("ALLOW_PRIVATE_UPSTREAMS", "true")
+	t.Setenv("COOKIE_SECURE", "yes")
+	t.Setenv("ALLOWED_HOSTS", "Router.Example.com, localhost ")
+	t.Setenv("TLS_CERT", "/tmp/cert.pem")
+	t.Setenv("TLS_KEY", "/tmp/key.pem")
+	cfg = loadConfig()
+	if !cfg.AllowOpenV1 || !cfg.AllowPrivateUpstreams || !cfg.CookieSecure || cfg.TLSCert != "/tmp/cert.pem" || cfg.TLSKey != "/tmp/key.pem" || len(cfg.AllowedHosts) != 2 || cfg.AllowedHosts[0] != "router.example.com" || cfg.AllowedHosts[1] != "localhost" {
+		t.Fatalf("env overrides = %+v", cfg)
+	}
+	for _, k := range []string{"ALLOW_OPEN_V1", "ALLOW_PRIVATE_UPSTREAMS", "COOKIE_SECURE", "ALLOWED_HOSTS", "TLS_CERT", "TLS_KEY"} {
+		t.Setenv(k, "")
 	}
 	if cfg.DataFile != "data/data.json" {
 		t.Fatalf("DataFile = %q", cfg.DataFile)
@@ -453,7 +470,7 @@ func TestLoginPageAndSessions(t *testing.T) {
 		"Cache-Control":           "no-store",
 		"X-Content-Type-Options":  "nosniff",
 		"Referrer-Policy":         "no-referrer",
-		"Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'",
+		"Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
 	} {
 		if got := resp.Header.Get(k); got != v {
 			t.Fatalf("login header %s = %q, want %q", k, got, v)
@@ -513,7 +530,7 @@ func TestLoginPageAndSessions(t *testing.T) {
 			session = c
 		}
 	}
-	if session == nil || session.Value == "" || !session.HttpOnly || session.SameSite != http.SameSiteLaxMode || session.Path != "/" {
+	if session == nil || session.Value == "" || !session.HttpOnly || session.SameSite != http.SameSiteStrictMode || session.Path != "/" {
 		t.Fatalf("session cookie = %+v", session)
 	}
 
@@ -580,9 +597,9 @@ func TestLoginPageAndSessions(t *testing.T) {
 		t.Fatalf("unauth /api = %d %v %q", code, hdr.Get("WWW-Authenticate"), body)
 	}
 
-	// /mcp keeps Basic auth (used by opencode.json) and still sends the challenge.
+	// /mcp keeps Basic auth for API clients but sends no browser prompt challenge.
 	code, hdr, _ = getWith("/mcp", nil)
-	if code != 401 || !strings.Contains(hdr.Get("WWW-Authenticate"), `Basic realm="Model Router"`) {
+	if code != 401 || hdr.Get("WWW-Authenticate") != "" {
 		t.Fatalf("unauth /mcp = %d %q", code, hdr.Get("WWW-Authenticate"))
 	}
 	if code, _, body := doReq(t, http.MethodPost, ts.URL+"/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, nil, "admin", "bootstrap-secret-1"); code != 200 || !strings.Contains(body, "list_models") {
@@ -740,7 +757,7 @@ func TestCryptoRoundTrip(t *testing.T) {
 		t.Fatal("verify accepted a wrong password")
 	}
 
-	if last4("abcdefgh") != "efgh" || last4("ab") != "ab" {
+	if last4("abcdefgh") != "efgh" || last4("ab") != "" {
 		t.Fatal("last4")
 	}
 	if h1, h2 := hashKey("k"), hashKey("k"); h1 != h2 || len(h1) != 64 {
@@ -2705,9 +2722,9 @@ func TestSessionsPersistAcrossRestart(t *testing.T) {
 	}
 }
 
-// The viewer role was removed: legacy data.json accounts/sessions with role
-// "viewer" migrate to operator on load, and the role is no longer creatable.
-func TestLegacyViewerRoleMigratesToOperator(t *testing.T) {
+// The viewer role was removed: legacy viewer accounts are disabled (fail
+// closed) and their sessions dropped instead of gaining operator access.
+func TestLegacyViewerRoleFailsClosed(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "data.json")
 	master := make([]byte, 32)
@@ -2720,11 +2737,11 @@ func TestLegacyViewerRoleMigratesToOperator(t *testing.T) {
 		t.Fatalf("LoadStore: %v", err)
 	}
 	acct, ok := store.AccountByUsername("oldviewer")
-	if !ok || acct.Role != "operator" {
-		t.Fatalf("legacy account = %+v ok=%v, want role operator", acct, ok)
+	if !ok || acct.Enabled || acct.Role != "operator" {
+		t.Fatalf("legacy account = %+v ok=%v, want disabled", acct, ok)
 	}
-	if _, ok := store.SessionByHash("abc", 1000); !ok {
-		t.Fatal("legacy session lost")
+	if _, ok := store.SessionByHash("abc", 1000); ok {
+		t.Fatal("legacy viewer session survived")
 	}
 	if _, err := store.AddAccount("newviewer", "some-pass-123", "viewer"); err == nil || !strings.Contains(err.Error(), "admin or operator") {
 		t.Fatalf("AddAccount(viewer) err = %v, want role rejection", err)
@@ -5129,6 +5146,13 @@ func TestThinkingModesApplyAndFallback(t *testing.T) {
 	}
 }
 
+func TestPBKDF2Vector(t *testing.T) {
+	got := hex.EncodeToString(pbkdf2SHA256([]byte("password"), []byte("salt"), 2, 32))
+	if got != "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43" {
+		t.Fatalf("pbkdf2 test vector = %s", got)
+	}
+}
+
 func TestConfigBackupExportImport(t *testing.T) {
 	_, srcStore, ts := newApp(t, "bootstrap-secret-1")
 
@@ -5157,7 +5181,7 @@ func TestConfigBackupExportImport(t *testing.T) {
 	if code, body := operator(http.MethodPost, "/api/config/export"); code != 403 || !strings.Contains(body, "admin account required") {
 		t.Fatalf("operator export = %d %q", code, body)
 	}
-	if code, _, body := doReq(t, http.MethodPost, ts.URL+"/api/config/export", `{"password":"short"}`, nil, "admin", "bootstrap-secret-1"); code != 400 || !strings.Contains(body, "at least 8") {
+	if code, _, body := doReq(t, http.MethodPost, ts.URL+"/api/config/export", `{"password":"short"}`, nil, "admin", "bootstrap-secret-1"); code != 400 || !strings.Contains(body, "at least 12") {
 		t.Fatalf("short backup password = %d %q", code, body)
 	}
 	code, _, body := doReq(t, http.MethodPost, ts.URL+"/api/config/export", `{"password":"backup-pass-123"}`, nil, "admin", "bootstrap-secret-1")
@@ -5180,7 +5204,7 @@ func TestConfigBackupExportImport(t *testing.T) {
 		}
 	}
 	var env configBackupFile
-	if err := json.Unmarshal([]byte(exp.Data), &env); err != nil || env.Format != configBackupFileFormat || env.Version != 1 || env.KDF != "sha256-iter" || env.Iterations != passwordIterations {
+	if err := json.Unmarshal([]byte(exp.Data), &env); err != nil || env.Format != configBackupFileFormat || env.Version != configBackupFileVer || env.KDF != accountKDFPBKDF2 || env.Iterations != pbkdf2Iterations {
 		t.Fatalf("backup envelope = %+v, %v", env, err)
 	}
 	if _, err := decryptConfigBackup("wrong-password-1", exp.Data); err == nil {
@@ -5284,6 +5308,198 @@ func TestConfigBackupExportImport(t *testing.T) {
 	}
 }
 
+func TestOpenV1FailsClosedByDefault(t *testing.T) {
+	fake := fakeUpstream(t)
+	store, _, _ := tempStore(t)
+	srv := NewServer(Config{Host: "127.0.0.1", Port: "8471", AdminPassword: "pw-open-test", AllowPrivateUpstreams: true, ProbeTimeout: 5 * time.Second, UpstreamTimeout: 5 * time.Second}, store)
+	ts := httptest.NewServer(http.HandlerFunc(srv.route))
+	defer ts.Close()
+	addKey(t, srv, store, "good1", "good-secret-1", fake.URL)
+	body := `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`
+	code, _, resp := doReq(t, http.MethodPost, ts.URL+"/v1/chat/completions", body, nil, "", "")
+	if code != 401 || !strings.Contains(resp, "no router keys configured") {
+		t.Fatalf("zero-router-key /v1 = %d %q, want 401 fail-closed", code, resp)
+	}
+	_, full, err := store.AddRouter("rt", 0, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _, resp = doReq(t, http.MethodPost, ts.URL+"/v1/chat/completions", body, map[string]string{"Authorization": "Bearer " + full}, "", "")
+	if code != 200 {
+		t.Fatalf("chat with router key = %d %q", code, resp)
+	}
+}
+
+func TestBootstrapSessionBoundToAdminPassword(t *testing.T) {
+	store, _, _ := tempStore(t)
+	cfg1 := Config{Host: "127.0.0.1", Port: "8471", AdminPassword: "pw-one", AllowPrivateUpstreams: true, ProbeTimeout: 5 * time.Second, UpstreamTimeout: 5 * time.Second}
+	ts1 := httptest.NewServer(http.HandlerFunc(NewServer(cfg1, store).route))
+	defer ts1.Close()
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.PostForm(ts1.URL+"/login", url.Values{"username": {"admin"}, "password": {"pw-one"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	var cookie *http.Cookie
+	for _, c := range resp.Cookies() {
+		if c.Name == sessionCookie {
+			cookie = c
+		}
+	}
+	if cookie == nil || cookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("login cookie = %+v", cookie)
+	}
+	getMe := func(ts *httptest.Server) int {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/me", nil)
+		req.AddCookie(cookie)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := getMe(ts1); code != 200 {
+		t.Fatalf("bootstrap session with same password = %d", code)
+	}
+	cfg2 := cfg1
+	cfg2.AdminPassword = "pw-two"
+	ts2 := httptest.NewServer(http.HandlerFunc(NewServer(cfg2, store).route))
+	defer ts2.Close()
+	if code := getMe(ts2); code != 401 {
+		t.Fatalf("bootstrap session after ADMIN_PASSWORD rotation = %d, want 401", code)
+	}
+}
+
+func TestSecurityOriginCSRFHeadersAndHost(t *testing.T) {
+	_, _, ts := newApp(t, "pw-security")
+	code, hdr, _ := doReq(t, http.MethodGet, ts.URL+"/login", "", nil, "", "")
+	if code != 200 || hdr.Get("X-Frame-Options") != "DENY" || !strings.Contains(hdr.Get("Content-Security-Policy"), "frame-ancestors 'none'") || !strings.Contains(hdr.Get("Permissions-Policy"), "camera=()") {
+		t.Fatalf("login security headers = %d %v", code, hdr)
+	}
+	auth := map[string]string{}
+	code, hdr, _ = doReq(t, http.MethodGet, ts.URL+"/api/stats", "", auth, "admin", "pw-security")
+	if code != 200 || hdr.Get("Cache-Control") != "no-store" || hdr.Get("X-Content-Type-Options") != "nosniff" || hdr.Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("json security headers = %d %v", code, hdr)
+	}
+	// Cross-origin / same-site mutations are rejected.
+	if code, _, _ := doReq(t, http.MethodPost, ts.URL+"/api/stats/reset", `{}`, map[string]string{"Origin": "http://evil.test"}, "admin", "pw-security"); code != 403 {
+		t.Fatalf("cross-origin API post = %d, want 403", code)
+	}
+	if code, _, _ := doReq(t, http.MethodPost, ts.URL+"/api/stats/reset", `{}`, map[string]string{"Sec-Fetch-Site": "same-site"}, "admin", "pw-security"); code != 403 {
+		t.Fatalf("same-site API post = %d, want 403", code)
+	}
+	if code, _, _ := doReq(t, http.MethodPost, ts.URL+"/api/stats/reset", `{}`, map[string]string{"Content-Type": "text/plain"}, "admin", "pw-security"); code != 415 {
+		t.Fatalf("text/plain API post = %d, want 415", code)
+	}
+	if code, _, _ := doReq(t, http.MethodPost, ts.URL+"/api/stats/reset", `{}`, map[string]string{"Origin": ts.URL}, "admin", "pw-security"); code != 200 {
+		t.Fatalf("same-origin API post = %d, want 200", code)
+	}
+	// Cross-site form login CSRF is rejected.
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/login", strings.NewReader("username=admin&password=pw-security"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "http://evil.test")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 403 {
+		t.Fatalf("cross-origin login = %d, want 403", resp.StatusCode)
+	}
+	// DNS-rebinding Host header rejected on a loopback-bound instance.
+	hreq, _ := http.NewRequest(http.MethodGet, ts.URL+"/healthz", nil)
+	hreq.Host = "evil.test"
+	hresp, err := http.DefaultClient.Do(hreq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hresp.Body.Close()
+	if hresp.StatusCode != 400 {
+		t.Fatalf("spoofed Host = %d, want 400", hresp.StatusCode)
+	}
+}
+
+func TestUpstreamSSRFAndBaseURLValidation(t *testing.T) {
+	for _, bad := range []string{"", "ftp://example.test/v1", "http://user:pass@example.test/v1", "https://example.test/v1?x=1", "https://example.test/v1#frag"} {
+		if validBaseURL(bad) {
+			t.Fatalf("validBaseURL(%q) = true", bad)
+		}
+	}
+	if !validBaseURL("https://api.example.test/v1") {
+		t.Fatal("valid https base URL rejected")
+	}
+	_, _, ts := setup(t)
+	code, _, body := doReq(t, http.MethodPost, ts.URL+"/api/upstream-keys", `{"provider":"openrouter","label":"bad","api_key":"k","base_url":"http://127.0.0.1:9/v1?x=1"}`, nil, "", "")
+	if code != 400 || !strings.Contains(body, "base_url") {
+		t.Fatalf("bad base_url create = %d %q", code, body)
+	}
+
+	var hits atomic.Int64
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		fmt.Fprint(w, `{"object":"list","data":[{"id":"gpt-4o-mini"}]}`)
+	}))
+	defer up.Close()
+	blockedStore, _, _ := tempStore(t)
+	blocked := NewServer(Config{Host: "127.0.0.1", Port: "8471", AdminPassword: "pw-ssrf", ProbeTimeout: 2 * time.Second, UpstreamTimeout: 2 * time.Second}, blockedStore)
+	k, err := blockedStore.AddUpstream("local", "openrouter", "sk-local", up.URL, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked.probeOne(k.ID)
+	status, lastErr := "", ""
+	for _, uk := range blockedStore.UpstreamList() {
+		if uk.ID == k.ID {
+			status, lastErr = uk.Status, uk.LastError
+		}
+	}
+	if hits.Load() != 0 || status == "ok" || !strings.Contains(lastErr, "blocked upstream destination") {
+		t.Fatalf("private upstream not blocked: hits=%d status=%q err=%q", hits.Load(), status, lastErr)
+	}
+}
+
+func TestLoginRateLimitAndPasswordFile(t *testing.T) {
+	_, _, ts := newApp(t, "pw-rate")
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	for i := 0; i < 8; i++ {
+		resp, err := client.PostForm(ts.URL+"/login", url.Values{"username": {"admin"}, "password": {"wrong-password"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 401 {
+			t.Fatalf("wrong login %d = %d, want 401", i+1, resp.StatusCode)
+		}
+	}
+	resp, err := client.PostForm(ts.URL+"/login", url.Values{"username": {"admin"}, "password": {"pw-rate"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 429 {
+		t.Fatalf("rate-limited login = %d, want 429", resp.StatusCode)
+	}
+
+	dir := t.TempDir()
+	path, err := writeBootstrapPasswordFile(dir, "generated-pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Base(path) != "bootstrap-password.txt" {
+		t.Fatalf("password file path = %q", path)
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("password file mode = %v, %v", fi, err)
+	}
+	b, _ := os.ReadFile(path)
+	if string(b) != "generated-pw\n" {
+		t.Fatalf("password file = %q", b)
+	}
+}
+
 func TestLicenseAndThirdPartyNotices(t *testing.T) {
 	_, _, ts := setup(t)
 	code, hdr, body := doReq(t, http.MethodGet, ts.URL+"/license", "", nil, "", "")
@@ -5346,7 +5562,7 @@ func TestSettingsConfigBackupUI(t *testing.T) {
 	for _, want := range []string{
 		`data-view="settings"`, `id="navSettings"`, `id="view-settings"`, `id="hSettings"`,
 		`id="settingsConfigBlock"`, `id="exportConfigBtn"`, `id="importConfigBtn"`, `id="importConfigFile"`,
-		`"/api/config/export"`, `"/api/config/import"`, `inputType: "password"`, `promptBackupPassword`,
+		`"/api/config/export"`, `"/api/config/import"`, `inputType: "password"`, `promptBackupPassword`, `minLen: 12`,
 	} {
 		if !strings.Contains(ui, want) {
 			t.Fatalf("ui missing settings/config backup piece: %s", want)

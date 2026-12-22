@@ -3,10 +3,12 @@ package main
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -33,7 +35,7 @@ func hashKey(key string) string {
 
 func last4(s string) string {
 	if len(s) <= 4 {
-		return s
+		return "" // never store/return a short secret in full
 	}
 	return s[len(s)-4:]
 }
@@ -50,12 +52,31 @@ func loadMasterKey(dataDir string) ([]byte, error) {
 		return sum[:], nil
 	}
 	path := filepath.Join(dataDir, "master.key")
-	b, err := os.ReadFile(path)
-	if err == nil {
+	readKey := func() ([]byte, error) {
+		fi, err := os.Lstat(path)
+		if err != nil {
+			return nil, err
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("master key %s is not a regular file", path)
+		}
+		if fi.Mode().Perm()&0o077 != 0 {
+			if err := os.Chmod(path, 0o600); err != nil {
+				return nil, fmt.Errorf("secure master key %s: %w", path, err)
+			}
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
 		raw, derr := hex.DecodeString(strings.TrimSpace(string(b)))
 		if derr != nil || len(raw) != 32 {
 			return nil, fmt.Errorf("master key file %s is corrupt; fix it or set MODELROUTER_MASTER_KEY", path)
 		}
+		return raw, nil
+	}
+	raw, err := readKey()
+	if err == nil {
 		return raw, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
@@ -68,8 +89,24 @@ func loadMasterKey(dataDir string) ([]byte, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(path, []byte(hex.EncodeToString(key)+"\n"), 0o600); err != nil {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return readKey()
+		}
 		return nil, err
+	}
+	_, werr := f.WriteString(hex.EncodeToString(key) + "\n")
+	if werr == nil {
+		werr = f.Sync()
+	}
+	cerr := f.Close()
+	if werr != nil {
+		_ = os.Remove(path)
+		return nil, werr
+	}
+	if cerr != nil {
+		return nil, cerr
 	}
 	return key, nil
 }
@@ -97,6 +134,9 @@ func encryptSecret(masterKey []byte, plain string) (string, error) {
 }
 
 func decryptSecret(masterKey []byte, stored string) (string, error) {
+	if !strings.HasPrefix(stored, secretPrefix) {
+		return "", errors.New("missing secret prefix")
+	}
 	gcm, err := newGCM(masterKey)
 	if err != nil {
 		return "", err
@@ -116,15 +156,24 @@ func decryptSecret(masterKey []byte, stored string) (string, error) {
 	return string(plain), nil
 }
 
-// Account passwords: salted iterated SHA-256, compared in constant time.
-const passwordIterations = 100000
+// Account passwords: legacy salted iterated SHA-256 plus PBKDF2-HMAC-SHA256
+// for newly created/reset accounts, compared in constant time.
+const (
+	passwordIterations   = 100000 // legacy accounts
+	pbkdf2Iterations     = 210000
+	accountKDFLegacy     = "sha256-iter"
+	accountKDFPBKDF2     = "pbkdf2-sha256"
+	accountIterationsMax = 500000
+	configBackupFileVer  = 2
+	configBackupFileVer1 = 1
+)
 
-// Configuration backups are JSON files encrypted with a key derived from the
-// user's backup password via salted iterated SHA-256 and AES-256-GCM.
+// Configuration backups are JSON files encrypted with AES-256-GCM using a
+// PBKDF2-HMAC-SHA256 key derived from the backup password.
 const (
 	configBackupFileFormat = "model-router-config-encrypted"
 	configBackupAAD        = "model-router-config:v1"
-	configBackupIterLimit  = 2 * passwordIterations
+	configBackupIterLimit  = 500000
 )
 
 type configBackupFile struct {
@@ -137,11 +186,47 @@ type configBackupFile struct {
 	Data       string `json:"data"`
 }
 
-func deriveBackupKey(password string, salt []byte, iterations int) ([]byte, error) {
+func pbkdf2SHA256(password, salt []byte, iterations, keyLen int) []byte {
+	if iterations <= 0 || keyLen <= 0 {
+		return nil
+	}
+	mac := hmac.New(sha256.New, password)
+	hashLen := mac.Size()
+	blocks := (keyLen + hashLen - 1) / hashLen
+	out := make([]byte, 0, blocks*hashLen)
+	var idx [4]byte
+	for block := 1; block <= blocks; block++ {
+		mac.Reset()
+		mac.Write(salt)
+		binary.BigEndian.PutUint32(idx[:], uint32(block))
+		mac.Write(idx[:])
+		u := mac.Sum(nil)
+		t := append([]byte(nil), u...)
+		for i := 1; i < iterations; i++ {
+			mac.Reset()
+			mac.Write(u)
+			u = mac.Sum(u[:0])
+			for j := range t {
+				t[j] ^= u[j]
+			}
+		}
+		out = append(out, t...)
+	}
+	return out[:keyLen]
+}
+
+func deriveBackupKey(kdf, password string, salt []byte, iterations int) ([]byte, error) {
 	if iterations <= 0 || iterations > configBackupIterLimit {
 		return nil, errors.New("invalid backup key derivation parameters")
 	}
-	return hex.DecodeString(hashPassword(password, salt, iterations))
+	switch kdf {
+	case accountKDFLegacy:
+		return hex.DecodeString(hashPassword(password, salt, iterations))
+	case accountKDFPBKDF2:
+		return pbkdf2SHA256([]byte(password), salt, iterations, 32), nil
+	default:
+		return nil, errors.New("unsupported backup kdf")
+	}
 }
 
 func encryptConfigBackup(password string, payload []byte) (string, error) {
@@ -152,7 +237,7 @@ func encryptConfigBackup(password string, payload []byte) (string, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return "", err
 	}
-	key, err := deriveBackupKey(password, salt, passwordIterations)
+	key, err := deriveBackupKey(accountKDFPBKDF2, password, salt, pbkdf2Iterations)
 	if err != nil {
 		return "", err
 	}
@@ -161,7 +246,7 @@ func encryptConfigBackup(password string, payload []byte) (string, error) {
 		return "", err
 	}
 	env := configBackupFile{
-		Format: configBackupFileFormat, Version: 1, KDF: "sha256-iter", Iterations: passwordIterations,
+		Format: configBackupFileFormat, Version: configBackupFileVer, KDF: accountKDFPBKDF2, Iterations: pbkdf2Iterations,
 		Salt: base64.RawURLEncoding.EncodeToString(salt), Nonce: base64.RawURLEncoding.EncodeToString(nonce),
 		Data: base64.RawURLEncoding.EncodeToString(gcm.Seal(nil, nonce, payload, []byte(configBackupAAD))),
 	}
@@ -178,7 +263,17 @@ func decryptConfigBackup(password, blob string) ([]byte, error) {
 	if err := json.Unmarshal([]byte(blob), &env); err != nil {
 		return nil, errors.New("not a Model Router configuration backup")
 	}
-	if env.Format != configBackupFileFormat || env.Version != 1 || env.KDF != "sha256-iter" {
+	if env.Format != configBackupFileFormat {
+		return nil, errors.New("unsupported backup format or version")
+	}
+	validKDF := false
+	switch env.Version {
+	case configBackupFileVer1:
+		validKDF = env.KDF == accountKDFLegacy
+	case configBackupFileVer:
+		validKDF = env.KDF == accountKDFPBKDF2
+	}
+	if !validKDF {
 		return nil, errors.New("unsupported backup format or version")
 	}
 	salt, err := base64.RawURLEncoding.DecodeString(env.Salt)
@@ -193,7 +288,7 @@ func decryptConfigBackup(password, blob string) ([]byte, error) {
 	if err != nil {
 		return nil, bad
 	}
-	key, err := deriveBackupKey(password, salt, env.Iterations)
+	key, err := deriveBackupKey(env.KDF, password, salt, env.Iterations)
 	if err != nil {
 		return nil, bad
 	}
@@ -224,4 +319,26 @@ func verifyPassword(passHashHex string, salt []byte, iterations int, password st
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(hashPassword(password, salt, iterations)), []byte(passHashHex)) == 1
+}
+
+func verifyAccountPassword(a *Account, password string) bool {
+	if a == nil {
+		return false
+	}
+	salt, err := hex.DecodeString(a.Salt)
+	if err != nil || len(salt) == 0 || a.Iterations <= 0 || a.Iterations > accountIterationsMax {
+		return false
+	}
+	switch a.KDF {
+	case accountKDFPBKDF2:
+		if a.Iterations < 100000 {
+			return false
+		}
+		hash := hex.EncodeToString(pbkdf2SHA256([]byte(password), salt, a.Iterations, 32))
+		return subtle.ConstantTimeCompare([]byte(hash), []byte(a.PassHash)) == 1
+	case "", accountKDFLegacy:
+		return verifyPassword(a.PassHash, salt, a.Iterations, password)
+	default:
+		return false
+	}
 }

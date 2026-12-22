@@ -70,6 +70,9 @@ func (s *Server) systemOne(w http.ResponseWriter, r *http.Request, rk *RouterKey
 	for i := range attempts {
 		a := &attempts[i]
 		u, status, respBytes, retryAfter, errMsg := s.tryOnce(r.Context(), a, "/systemone", bodyBytes)
+		if r.Context().Err() != nil {
+			return // client canceled: never punish healthy keys
+		}
 		lat := time.Since(start).Milliseconds()
 		if status == 200 {
 			var resp struct {
@@ -122,5 +125,5 @@ func (s *Server) systemOne(w http.ResponseWriter, r *http.Request, rk *RouterKey
 	if code == 0 {
 		code = 502
 	}
-	writeSystemOneErr(w, 502, fmt.Sprintf("all providers failed (last: %d %s)", code, strings.TrimSpace(lastErr)))
+	writeSystemOneErr(w, 502, fmt.Sprintf("all providers failed (last: %d %s)", code, truncate(strings.TrimSpace(lastErr), 200)))
 }

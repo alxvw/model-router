@@ -40,12 +40,21 @@ services:
     image: ghcr.io/alxvw/model-router:latest
     container_name: model-router
     ports:
-      - "8471:8471"
+      - "127.0.0.1:8471:8471"
     volumes:
       - modelrouter-data:/data
     environment:
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-change-this}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env or the environment}
       MODELROUTER_MASTER_KEY: ${MODELROUTER_MASTER_KEY:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-0}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-127.0.0.1,localhost}
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
     restart: unless-stopped
 
 volumes:
@@ -55,24 +64,27 @@ volumes:
 ### Run with Docker
 
 ```sh
-docker run -d --name model-router -p 8471:8471 \
+docker run -d --name model-router -p 127.0.0.1:8471:8471 \
   -v modelrouter-data:/data \
-  -e ADMIN_PASSWORD='change-this' \
+  -e ADMIN_PASSWORD="${ADMIN_PASSWORD:?set ADMIN_PASSWORD}" \
   -e MODELROUTER_MASTER_KEY="${MODELROUTER_MASTER_KEY:-}" \
+  -e ALLOWED_HOSTS="${ALLOWED_HOSTS:-127.0.0.1,localhost}" \
+  --read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp \
   ghcr.io/alxvw/model-router:latest
 ```
 
-Both the Compose file and Docker command pass `MODELROUTER_MASTER_KEY` through
-when it is set in the environment; leave it unset or empty and a `master.key`
-is generated inside the volume. Back up `master.key` if you rely on it, or set
-a fixed 64-hex key/passphrase. To build the image locally instead, run
-`docker build -t model-router:local .` and use that tag.
+Both examples require a strong `ADMIN_PASSWORD` (set it in `.env`/the
+environment). They also pass `MODELROUTER_MASTER_KEY` through when set; leave
+it empty to generate `master.key` inside the volume (back that file up), or
+set a fixed 64-hex key/passphrase. Both publish only on `127.0.0.1`; expose it
+through a TLS reverse proxy. To build locally instead, run
+`docker build -t model-router:local .`.
 
 ### Run the binary
 
 ```sh
 make build       # or: go build -o modelrouter .
-./modelrouter    # prints e.g. http://192.168.x.x:8471 (LAN IP, port 8471)
+./modelrouter    # http://127.0.0.1:8471 by default; prints the URL (data: ./data)
 ```
 
 Then:
@@ -90,8 +102,7 @@ curl http://192.168.x.x:8471/v1/chat/completions \
   -d '{"model":"model-router","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-While no router key exists the API is open to anyone who can reach the host —
-create a key before exposing it.
+`/v1` fails closed while no router key exists: create one in the UI first.
 
 ## System requirements
 
@@ -100,7 +111,7 @@ create a key before exposing it.
 | CPU | Linux `amd64`, `arm64` or `armv7`; one core is sufficient (low-power ARM boards work) |
 | Memory | ~32 MB typical RSS; 64 MB minimum, 128 MB recommended (soft Go heap limit is 128 MB) |
 | Disk | ~10 MB for the static binary or container image; allow ~30 MB free for the data directory (`data.json` request history is capped at 10 MB, plus a temporary snapshot during flush) |
-| Network | Outbound HTTPS to provider APIs; inbound TCP `8471` for the UI/API (put behind a TLS reverse proxy before exposing it publicly) |
+| Network | Outbound HTTPS to provider APIs (set `ALLOW_PRIVATE_UPSTREAMS=1` only for intentional local/private upstreams); inbound loopback `8471` by default, via a TLS reverse proxy or `TLS_CERT`/`TLS_KEY` for public access |
 | Runtime | No database or external runtime required; static binary with Docker or systemd optional; Go 1.23+ only to build; modern JS-capable browser for the web UI |
 
 Runtime state (request history, counters, health/model checks) is written to
@@ -113,7 +124,8 @@ keep memory low.
 ## API
 
 Use the same router key everywhere (`Authorization: Bearer …`, or `x-api-key`
-for Anthropic clients).
+for Anthropic clients). Any `/v1/*` request is rejected while no router key
+exists (unless `ALLOW_OPEN_V1=1` is explicitly set for a local-only opt-in).
 
 | Endpoint | Purpose |
 |---|---|
@@ -197,11 +209,12 @@ Everything is embedded in the binary — `ui.html`, `login.html`, `favicon.svg`,
   comboboxes, not native browser selects. Applied before first paint; subtle
   motion disabled under `prefers-reduced-motion`.
 - **Settings:** admin-only **Export configuration** / **Import configuration**.
-  Export asks for a password, encrypts providers, provider keys (with API
-  keys), router keys, accounts and hidden models into a downloadable file
-  (password-derived AES-256-GCM; excludes request history and sessions).
-  Import asks for the same password and replaces this instance's
-  configuration; browser appearance/theme settings are per-browser.
+  Export asks for a password (at least 12 characters), encrypts providers,
+  provider keys (with API keys), router keys, accounts and hidden models into a
+  downloadable file (PBKDF2-HMAC-SHA256 + AES-256-GCM; excludes request history
+  and sessions). Import asks for the same password, replaces this instance's
+  configuration, re-encrypts provider secrets with its master key, and clears
+  sessions (sign in again); browser appearance/theme settings are per-browser.
 
 ## Limits, probing & verification
 
@@ -219,27 +232,52 @@ Everything is embedded in the binary — `ui.html`, `login.html`, `favicon.svg`,
   requests refresh checks. Short outages (<10m) recover immediately without
   automatically re-verifying every model.
 - **Concurrency:** in-flight attempts are tracked per key/model and spread
-  bursts across idle keys/models; transports allow 256 idle / 64 per-host
-  connections with HTTP/2; memory stays low through a 128 MB soft heap limit
-  and streamed store loading/saving.
+  bursts across idle keys/models; transports allow 64 idle / 16 idle per-host
+  connections with HTTP/2 and a per-host cap; memory stays low through a
+  128 MB soft heap limit and streamed store loading/saving. Router-key request
+  limits are reserved atomically at authentication.
 
 ## Security
 
 - Provider secrets are **AES-256-GCM encrypted** (`enc:v1:`) in `data.json`
-  (mode `0600`) and never returned (masked `••••last4` only). Master key comes
-  from `MODELROUTER_MASTER_KEY` (64 hex chars or passphrase hashed with SHA-256)
-  or generated into `master.key` (0600) beside `data.json`. Back up master key
-  + data together.
+  (mode `0600`) and never returned (masked `••••last4` only; short secrets are
+  not revealed). The master key comes from `MODELROUTER_MASTER_KEY` (64 hex
+  chars or passphrase hashed with SHA-256) or is generated into `master.key`
+  (0600) beside `data.json`. Startup rejects undecryptable keys and tightens
+  loose file modes; back up master key + data together.
 - Router keys are stored as SHA-256 hashes only; full key shown once. Browser
-  session tokens are stored as SHA-256 hashes (`sessions` in `data.json`).
-- Account passwords use salted iterated SHA-256 (100k rounds), never stored or
-  returned in plaintext.
-- UI always requires login; `/` redirects to `/login` with HttpOnly
-  SameSite=Lax session cookie (7 days). HTML routes trust only the session
-  cookie; API/MCP clients may use HTTP Basic.
+  session tokens are stored as SHA-256 hashes; bootstrap sessions are bound to
+  the current `ADMIN_PASSWORD` (rotation/restart with a new generated password
+  invalidates them). Disabling an account or importing a config clears its
+  sessions. Legacy `viewer` accounts are disabled instead of upgraded.
+- Account passwords use PBKDF2-HMAC-SHA256 (210k iterations) for new/reset
+  accounts; legacy salted iterated SHA-256 (100k) accounts still verify. Never
+  stored or returned in plaintext.
+- UI always requires login; cookies are `HttpOnly`, `SameSite=Strict`, and
+  `Secure` when using TLS or `COOKIE_SECURE=1`. HTML routes trust only the
+  session cookie; API/MCP clients may use HTTP Basic. Mutating requests require
+  same-origin `Origin`/`Sec-Fetch-Site` and JSON `Content-Type`, and a Host
+  allowlist when bound to a non-wildcard address (`ALLOWED_HOSTS` behind a
+  proxy). Login/Basic checks are throttled and use dummy hashes for unknown
+  users.
+- Security headers: CSP with `frame-ancestors 'none'`, `X-Frame-Options: DENY`,
+  `nosniff`, `no-referrer`, `Permissions-Policy`, `Cache-Control: no-store` on
+  JSON, plus HSTS when TLS/`COOKIE_SECURE` is active.
+- `/v1` fails closed while no router keys exist; `ALLOW_OPEN_V1=1` is an
+  explicit local-only opt-in. Request limits are reserved at auth time.
+- Upstream requests reject credentials/query/fragment in base URLs, block
+  loopback/private/link-local destinations and metadata IPs by default
+  (`ALLOW_PRIVATE_UPSTREAMS=1` to opt in), limit redirects to the same host and
+  scheme, and set dial/TLS/header timeouts.
+- Configuration backups are encrypted with a PBKDF2-HMAC-SHA256 key and
+  AES-256-GCM (12+ character password); provider secrets are re-encrypted with
+  the destination master key on import.
 - Usage events store metadata only — never prompts or responses.
-- Bind `HOST=127.0.0.1` to keep local-only; put behind TLS/reverse proxy before
-  exposing the UI beyond your LAN.
+- The server binds `127.0.0.1` by default. For public access put it behind a
+  TLS reverse proxy with `COOKIE_SECURE=1` and
+  `ALLOWED_HOSTS=router.example.com` (or set `TLS_CERT`/`TLS_KEY` for built-in
+  HTTPS), firewall port `8471`, and delete `bootstrap-password.txt` after
+  copying the generated admin password.
 
 ## Providers
 
@@ -341,10 +379,15 @@ TokenRouter.io `https://api.tokenrouter.io/v1`, Zhipu international
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `HOST` / `PORT` | `0.0.0.0` / `8471` | Listen address/port (`LAN IP` shown on startup) |
+| `HOST` / `PORT` | `127.0.0.1` / `8471` | Listen address/port (Docker image sets `HOST=0.0.0.0` inside the container while publishing to localhost) |
 | `DATA_DIR` / `DATA_FILE` | `./data` / `$DATA_DIR/data.json` | State file location |
 | `MODELROUTER_MASTER_KEY` | generated `master.key` | Master key (64 hex chars or passphrase) |
-| `ADMIN_PASSWORD` | generated per run (printed) | Bootstrap admin password; set for stable value |
+| `ADMIN_PASSWORD` | generated per run (`<data dir>/bootstrap-password.txt`, 0600) | Bootstrap admin password; set a strong value for stable/Compose deployments |
+| `ALLOW_OPEN_V1` | off | Explicit opt-in to unauthenticated `/v1` while zero router keys exist (local only; unsafe on public networks) |
+| `ALLOW_PRIVATE_UPSTREAMS` | off | Allow loopback/private/link-local upstream base URLs (blocks SSRF by default) |
+| `ALLOWED_HOSTS` | empty | Comma-separated Host allowlist; required behind a reverse proxy when bound to loopback |
+| `COOKIE_SECURE` | off | Set `1` behind a TLS reverse proxy (Secure cookie + HSTS) |
+| `TLS_CERT` / `TLS_KEY` | empty | Both set enables built-in HTTPS instead of plain HTTP |
 | `PROBE_INTERVAL` | `5m` | Periodic probe interval |
 | `PROBE_TIMEOUT` | `10s` | Per-key probe timeout |
 | `UPSTREAM_TIMEOUT` | `120s` | Non-streaming upstream timeout |
@@ -356,18 +399,29 @@ TokenRouter.io `https://api.tokenrouter.io/v1`, Zhipu international
 make armv7 arm64  # modelrouter-linux-armv7 / modelrouter-linux-arm64
 ```
 
-- **Systemd:** use the generic `model-router.service` template (creates/runs as
-  user `modelrouter`, data in `/var/lib/model-router`, binary
-  `/usr/local/bin/modelrouter`). Point `EnvironmentFile=-/etc/default/model-router`
-  at secrets such as `ADMIN_PASSWORD` and optionally `MODELROUTER_MASTER_KEY`.
+- **Systemd:** create a system user/group `modelrouter` first, then use the
+  `model-router.service` template (data in `/var/lib/model-router` via
+  `StateDirectory`, binary `/usr/local/bin/modelrouter`, binds `127.0.0.1`,
+  sandboxed with `ProtectSystem=strict`, empty capabilities, `UMask=0077`). Put
+  `ADMIN_PASSWORD` and optionally `MODELROUTER_MASTER_KEY` in a root-owned
+  `0600` `/etc/default/model-router` file.
+- **Public/TLS:** terminate TLS at a reverse proxy that preserves the original
+  `Host` header, set `ALLOWED_HOSTS=your.domain COOKIE_SECURE=1`, and keep port
+  `8471` bound to `127.0.0.1`. Alternatively enable built-in HTTPS with
+  `TLS_CERT=/path/fullchain.pem TLS_KEY=/path/privkey.pem`. Do not expose plain
+  HTTP directly to the internet.
 - **Docker / GHCR:** GitHub Actions (`.github/workflows/ghcr.yml`) publishes
   multi-arch `linux/amd64`, `linux/arm64` and `linux/arm/v7` images to
   `ghcr.io/alxvw/model-router` on pushes to `main` and `v*` tags (or manual
   workflow dispatch); the package is private for now (authenticate with a
-  GitHub token that has `read:packages` when pulling). Build locally with
-  `docker build -t model-router:local .`; the image is `scratch` + the static
-  binary + `/licenses`.
-- The UI prints the LAN URL on startup; use `HOST=127.0.0.1` for local-only.
+  GitHub token that has `read:packages` when pulling). The final image is
+  `scratch` + the static binary + CA certificates + `/licenses`, runs as
+  numeric UID `65532`, and Compose publishes only `127.0.0.1` with a read-only
+  root filesystem and dropped capabilities. Build locally with
+  `docker build -t model-router:local .`.
+- **First start without `ADMIN_PASSWORD`:** the generated bootstrap password is
+  written to `<data dir>/bootstrap-password.txt` (mode `0600`) and is not
+  printed to logs; copy it and delete the file.
 
 ## Development
 
@@ -386,7 +440,8 @@ thinking modes, benchmark fallback, concurrency and license endpoints. See
 omits `usage`; Anthropic/Responses translations drop output reasoning blocks,
 documents and server tools; `data.json` is the whole database (don't hand-edit
 while running); an unclean shutdown can lose up to `FLUSH_INTERVAL` (default
-15m) of runtime history/counters/health state; duplicate provider secrets (same
+15m) of runtime history/counters/health state; existing legacy accounts keep
+their old SHA-256 hash until a password reset; duplicate provider secrets (same
 provider + key) are rejected.
 
 ## License

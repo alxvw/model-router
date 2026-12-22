@@ -1321,6 +1321,8 @@ function closeUiDialog(value) {
   if (!uiDialogResolve) { if (dlg.open) dlg.close(); return; }
   const resolve = uiDialogResolve;
   uiDialogResolve = null;
+  const input = document.getElementById("uiDialogInput");
+  if (input) input.value = "";
   if (dlg.open) dlg.close(); else dlg.removeAttribute("open");
   if (uiDialogReturnFocus && typeof uiDialogReturnFocus.focus === "function") {
     try { uiDialogReturnFocus.focus(); } catch (e) {}
@@ -1342,6 +1344,9 @@ function uiDialog(opts) {
     input.value = opts.inputValue || "";
     input.placeholder = opts.placeholder || "";
     input.readOnly = !!opts.readonly;
+    input.autocomplete = opts.inputType === "password" ? "new-password" : "off";
+  } else {
+    input.value = "";
   }
   const ok = $("uiDialogOk"), cancel = $("uiDialogCancel");
   ok.textContent = opts.confirmText || "Confirm";
@@ -1999,7 +2004,7 @@ function renderStats(s) {
       rec.map((e) => `<tr><td class="num nowrap">${esc(when(e.ts))}</td><td>${esc(e.model)}${e.actual_model && e.actual_model !== e.model ? `<span class="sub">actual ${esc(e.actual_model)}</span>` : ""}</td><td>${esc(e.provider || "–")}</td><td class="num nowrap" title="${fmt(e.total_tokens)} tokens">${fmtTok(e.total_tokens)}</td><td>${tag(e.status === "ok" ? "ok" : "error")}</td><td class="num nowrap">${fmt(e.latency_ms)} ms</td></tr>`).join("") +
       `</tbody></table></div>`;
   }
-  const origin = s.display_host ? `http://${s.display_host}:${s.port}` : location.origin;
+  const origin = location.origin && location.origin !== "null" ? location.origin : (s.display_host ? `http://${s.display_host}:${s.port}` : "");
   $("baseUrl").textContent = origin + "/v1";
   $("anthropicBase").textContent = origin;
   $("mcpUrl").textContent = origin + "/mcp";
@@ -2391,9 +2396,9 @@ $("exportConfigBtn").addEventListener("click", async () => {
   const pw = await promptBackupPassword({
     title: "Export configuration",
     message: "Enter a password to encrypt this configuration backup. You will need the same password to import it later; it is not stored and cannot be recovered.",
-    label: "Password (at least 8 characters)",
+    label: "Password (at least 12 characters)",
     confirmText: "Encrypt & download",
-    minLen: 8,
+    minLen: 12,
   });
   if (pw === null) return;
   const btn = $("exportConfigBtn");

@@ -21,9 +21,10 @@ type mcpTool struct {
 }
 
 type rpcEnvelope struct {
-	ID     json.RawMessage `json:"id"`
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params"`
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
 }
 
 func emptySchema() json.RawMessage {
@@ -69,19 +70,32 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request, p *principal)
 		w.WriteHeader(405)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+	body, err := io.ReadAll(r.Body)
 	r.Body.Close()
 	if err != nil {
-		writeRPCError(w, nil, -32700, "parse error")
+		writeRPCError(w, nil, -32700, "parse error or request too large")
 		return
 	}
 	var env rpcEnvelope
-	if json.Unmarshal(body, &env) != nil {
+	if err := json.Unmarshal(body, &env); err != nil {
 		writeRPCError(w, nil, -32700, "parse error")
 		return
 	}
+	if env.JSONRPC != "2.0" || env.Method == "" {
+		writeRPCError(w, nil, -32600, "invalid request (jsonrpc must be 2.0)")
+		return
+	}
 	if strings.HasPrefix(env.Method, "notifications/") {
-		w.WriteHeader(202)
+		if len(env.ID) == 0 || string(env.ID) == "null" {
+			w.WriteHeader(202)
+			return
+		}
+		writeRPCError(w, env.ID, -32600, "notifications must not have an id")
+		return
+	}
+	if len(env.ID) == 0 || string(env.ID) == "null" {
+		writeRPCError(w, nil, -32600, "id is required")
 		return
 	}
 	switch env.Method {
@@ -177,10 +191,10 @@ func (s *Server) callMCPTool(r *http.Request, p *principal, name string, args js
 	case "set_model_hidden":
 		var in struct {
 			Model  string `json:"model"`
-			Hidden bool   `json:"hidden"`
+			Hidden *bool  `json:"hidden"`
 		}
-		if err := json.Unmarshal(args, &in); err != nil {
-			return nil, fmt.Errorf("invalid arguments: %v", err)
+		if err := json.Unmarshal(args, &in); err != nil || in.Hidden == nil {
+			return nil, errors.New("model and hidden (boolean) are required")
 		}
 		canon := CanonicalModel(in.Model)
 		found := false
@@ -193,9 +207,10 @@ func (s *Server) callMCPTool(r *http.Request, p *principal, name string, args js
 		if !found {
 			return nil, errors.New("model not found: " + in.Model)
 		}
-		s.store.SetModelHidden(canon, in.Hidden)
+		hidden := *in.Hidden
+		s.store.SetModelHidden(canon, hidden)
 		_ = s.store.Flush()
-		return map[string]any{"model": canon, "hidden": in.Hidden}, nil
+		return map[string]any{"model": canon, "hidden": hidden}, nil
 	case "probe_all_keys":
 		go s.probeAll(false)
 		return map[string]any{"started": true}, nil
@@ -272,6 +287,12 @@ func (s *Server) callMCPTool(r *http.Request, p *principal, name string, args js
 		if in.Label == "" {
 			in.Label = in.Provider
 		}
+		if len(in.Label) > 120 || in.TokenLimit < 0 || in.RequestLimit < 0 {
+			return nil, errors.New("label too long or negative limit")
+		}
+		if in.BaseURL != "" && !validBaseURL(in.BaseURL) {
+			return nil, errInvalidBaseURL
+		}
 		k, err := s.store.AddUpstream(in.Label, in.Provider, in.APIKey, in.BaseURL, in.TokenLimit, in.RequestLimit)
 		if err != nil {
 			return nil, err
@@ -301,6 +322,9 @@ func (s *Server) callMCPTool(r *http.Request, p *principal, name string, args js
 		}
 		if in.Label == "" {
 			in.Label = "router key"
+		}
+		if len(in.Label) > 120 || in.TokenLimit < 0 || in.RequestLimit < 0 || in.ExpiresAt < 0 {
+			return nil, errors.New("label too long or negative limit/expiry")
 		}
 		k, full, err := s.store.AddRouter(in.Label, in.TokenLimit, in.RequestLimit, in.ExpiresAt)
 		if err != nil {
