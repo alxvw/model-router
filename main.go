@@ -2164,7 +2164,11 @@ func (s *Server) hostAllowed(r *http.Request) bool {
 	if len(s.cfg.AllowedHosts) > 0 {
 		for _, allowed := range s.cfg.AllowedHosts {
 			a := strings.ToLower(strings.TrimSpace(allowed))
-			if host == a || hostname == hostnameOnly(a) {
+			an := hostnameOnly(a)
+			if a == "*" || an == "*" || an == "0.0.0.0" || an == "::" {
+				return true // wildcard: allow any Host (LAN / reverse proxy use)
+			}
+			if host == a || hostname == an {
 				return true
 			}
 		}

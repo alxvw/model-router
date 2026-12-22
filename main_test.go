@@ -5423,6 +5423,28 @@ func TestSecurityOriginCSRFHeadersAndHost(t *testing.T) {
 	}
 }
 
+func TestAllowedHostsWildcard(t *testing.T) {
+	store, _, _ := tempStore(t)
+	for _, allowed := range []string{"0.0.0.0", "*", "::"} {
+		srv := NewServer(Config{Host: "127.0.0.1", AllowedHosts: []string{allowed}}, store)
+		req := httptest.NewRequest(http.MethodGet, "http://192.168.1.50:8470/healthz", nil)
+		req.Host = "192.168.1.50:8470"
+		if !srv.hostAllowed(req) {
+			t.Fatalf("ALLOWED_HOSTS=%q rejected LAN Host", allowed)
+		}
+	}
+	srv := NewServer(Config{Host: "127.0.0.1", AllowedHosts: []string{"router.example.com"}}, store)
+	req := httptest.NewRequest(http.MethodGet, "http://router.example.com/healthz", nil)
+	req.Host = "router.example.com"
+	if !srv.hostAllowed(req) {
+		t.Fatal("exact allowed host rejected")
+	}
+	req.Host = "evil.example"
+	if srv.hostAllowed(req) {
+		t.Fatal("unlisted host accepted")
+	}
+}
+
 func TestUpstreamSSRFAndBaseURLValidation(t *testing.T) {
 	for _, bad := range []string{"", "ftp://example.test/v1", "http://user:pass@example.test/v1", "https://example.test/v1?x=1", "https://example.test/v1#frag"} {
 		if validBaseURL(bad) {

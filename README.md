@@ -46,7 +46,7 @@ services:
     environment:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env or the environment}
       MODELROUTER_MASTER_KEY: ${MODELROUTER_MASTER_KEY:-}
-      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-127.0.0.1,localhost}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-0.0.0.0}
     read_only: true
     cap_drop:
       - ALL
@@ -67,7 +67,7 @@ docker run -d --name model-router -p 8471:8471 \
   -v modelrouter-data:/data \
   -e ADMIN_PASSWORD="${ADMIN_PASSWORD:?set ADMIN_PASSWORD}" \
   -e MODELROUTER_MASTER_KEY="${MODELROUTER_MASTER_KEY:-}" \
-  -e ALLOWED_HOSTS="${ALLOWED_HOSTS:-127.0.0.1,localhost}" \
+  -e ALLOWED_HOSTS="${ALLOWED_HOSTS:-0.0.0.0}" \
   --read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp \
   ghcr.io/alxvw/model-router:latest
 ```
@@ -75,10 +75,9 @@ docker run -d --name model-router -p 8471:8471 \
 Both examples require a strong `ADMIN_PASSWORD` (set it in `.env`/the
 environment). They also pass `MODELROUTER_MASTER_KEY` through when set; leave
 it empty to generate `master.key` inside the volume (back that file up), or
-set a fixed 64-hex key/passphrase. Both publish port `8471`; access is gated
-by `ALLOWED_HOSTS` (defaults to `127.0.0.1,localhost`). Set it to your LAN
-host or public domain when accessing remotely, and expose it through a TLS
-reverse proxy. To build locally instead, run
+set a fixed 64-hex key/passphrase. Both publish port `8471`; `ALLOWED_HOSTS`
+defaults to `0.0.0.0` (wildcard, any Host) for LAN use. Set it to your public
+domain when using a TLS reverse proxy for stricter Host checking. To build locally instead, run
 `docker build -t model-router:local .`.
 
 ### Run the binary
@@ -386,7 +385,7 @@ TokenRouter.io `https://api.tokenrouter.io/v1`, Zhipu international
 | `ADMIN_PASSWORD` | generated per run (`<data dir>/bootstrap-password.txt`, 0600) | Bootstrap admin password; set a strong value for stable/Compose deployments |
 | `ALLOW_OPEN_V1` | off | Explicit opt-in to unauthenticated `/v1` while zero router keys exist (local only; unsafe on public networks) |
 | `ALLOW_PRIVATE_UPSTREAMS` | off | Allow loopback/private/link-local upstream base URLs (blocks SSRF by default) |
-| `ALLOWED_HOSTS` | empty | Comma-separated Host allowlist; required behind a reverse proxy when bound to loopback |
+| `ALLOWED_HOSTS` | empty | Comma-separated Host allowlist; `*` or `0.0.0.0` allows any Host. Required behind a reverse proxy when bound to loopback; set your domain for strict Host checking |
 | `TLS_CERT` / `TLS_KEY` | empty | Both set enables built-in HTTPS instead of plain HTTP |
 | `PROBE_INTERVAL` | `5m` | Periodic probe interval |
 | `PROBE_TIMEOUT` | `10s` | Per-key probe timeout |
