@@ -1851,7 +1851,7 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, p *principal)
 			Password string `json:"password"`
 			Data     string `json:"data"`
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
+		r.Body = http.MaxBytesReader(w, r.Body, 32<<20)
 		err := json.NewDecoder(r.Body).Decode(&in)
 		_ = r.Body.Close()
 		if err != nil {

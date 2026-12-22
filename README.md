@@ -210,11 +210,13 @@ Everything is embedded in the binary — `ui.html`, `login.html`, `favicon.svg`,
   motion disabled under `prefers-reduced-motion`.
 - **Settings:** admin-only **Export configuration** / **Import configuration**.
   Export asks for a password (at least 12 characters), encrypts providers,
-  provider keys (with API keys), router keys, accounts and hidden models into a
-  downloadable file (PBKDF2-HMAC-SHA256 + AES-256-GCM; excludes request history
-  and sessions). Import asks for the same password, replaces this instance's
-  configuration, re-encrypts provider secrets with its master key, and clears
-  sessions (sign in again); browser appearance/theme settings are per-browser.
+  provider keys (with API keys), router keys, accounts, hidden models, usage
+  statistics and request history (metadata only) into a downloadable file
+  (PBKDF2-HMAC-SHA256 + AES-256-GCM; excludes sessions). Import asks for the
+  same password, replaces this instance's configuration, statistics and
+  request history, re-encrypts provider secrets with its master key, and
+  clears sessions (sign in again); browser appearance/theme settings are
+  per-browser.
 
 ## Limits, probing & verification
 
@@ -270,8 +272,9 @@ Everything is embedded in the binary — `ui.html`, `login.html`, `favicon.svg`,
   (`ALLOW_PRIVATE_UPSTREAMS=1` to opt in), limit redirects to the same host and
   scheme, and set dial/TLS/header timeouts.
 - Configuration backups are encrypted with a PBKDF2-HMAC-SHA256 key and
-  AES-256-GCM (12+ character password); provider secrets are re-encrypted with
-  the destination master key on import.
+  AES-256-GCM (12+ character password); they include configuration, statistics,
+  and request-history metadata (never prompts/responses), exclude sessions, and
+  re-encrypt provider secrets with the destination master key on import.
 - Usage events store metadata only — never prompts or responses.
 - The server binds `127.0.0.1` by default. For public access put it behind a
   TLS reverse proxy with `ALLOWED_HOSTS=router.example.com` (or set

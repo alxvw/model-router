@@ -394,8 +394,9 @@ type storeFile struct {
 }
 
 const (
-	configBackupFormat  = "model-router-config"
-	configBackupVersion = 1
+	configBackupFormat        = "model-router-config"
+	configBackupVersion       = 2
+	configBackupVersionLegacy = 1
 )
 
 // backupUpstream carries the decrypted provider secret inside the encrypted
@@ -414,11 +415,13 @@ type configBackupData struct {
 	RouterKeys      []*RouterKey      `json:"router_keys,omitempty"`
 	Accounts        []*Account        `json:"accounts,omitempty"`
 	HiddenModels    map[string]bool   `json:"hidden_models,omitempty"`
+	Events          []*Event          `json:"events,omitempty"` // request history/usage statistics (metadata only)
 }
 
-// ExportConfig returns the portable configuration payload (without usage
-// events or sessions, with provider secrets decrypted for re-encryption under
-// the backup password). Callers must encrypt it before returning it to a client.
+// ExportConfig returns the portable configuration payload (configuration,
+// request history/statistics, and decrypted provider secrets for re-encryption
+// under the backup password; sessions are excluded). Callers must encrypt it
+// before returning it to a client.
 func (s *Store) ExportConfig() ([]byte, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -484,18 +487,26 @@ func (s *Store) ExportConfig() ([]byte, error) {
 			out.HiddenModels[k] = v
 		}
 	}
+	for _, ev := range s.data.Events {
+		if ev == nil {
+			continue
+		}
+		cp := *ev
+		out.Events = append(out.Events, &cp)
+	}
 	return json.Marshal(out)
 }
 
 // ImportConfig validates a configuration payload and replaces providers, keys,
-// router keys, accounts and hidden models. Usage events and valid sessions are
-// kept; stale sessions for removed/disabled accounts are dropped.
+// router keys, accounts, hidden models and (in version 2+) request history
+// events. Legacy version 1 backups keep the target's existing events. Sessions
+// are always cleared.
 func (s *Store) ImportConfig(data []byte) error {
 	var cb configBackupData
 	if err := json.Unmarshal(data, &cb); err != nil {
 		return errors.New("invalid configuration backup")
 	}
-	if cb.Format != configBackupFormat || cb.Version != configBackupVersion {
+	if cb.Format != configBackupFormat || (cb.Version != configBackupVersion && cb.Version != configBackupVersionLegacy) {
 		return errors.New("unsupported configuration backup format or version")
 	}
 	cps := make([]*CustomProvider, 0, len(cb.CustomProviders))
@@ -638,6 +649,23 @@ func (s *Store) ImportConfig(data []byte) error {
 	if len(hidden) == 0 {
 		hidden = nil
 	}
+	var events []*Event
+	if cb.Version >= configBackupVersion {
+		events = make([]*Event, 0, len(cb.Events))
+		for _, ev := range cb.Events {
+			if ev == nil {
+				continue
+			}
+			cp := *ev
+			cp.Model = truncate(cp.Model, 256)
+			cp.ActualModel = truncate(cp.ActualModel, 256)
+			cp.Provider = truncate(cp.Provider, 128)
+			cp.UpstreamID = truncate(cp.UpstreamID, 128)
+			cp.RouterID = truncate(cp.RouterID, 128)
+			cp.Status = truncate(cp.Status, 32)
+			events = append(events, &cp)
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.data.CustomProviders = cps
@@ -645,6 +673,11 @@ func (s *Store) ImportConfig(data []byte) error {
 	s.data.Routers = routers
 	s.data.Accounts = accounts
 	s.data.HiddenModels = hidden
+	if cb.Version >= configBackupVersion {
+		s.data.Events = events
+		s.initEventSizesLocked()
+		s.trimEventsLocked()
+	}
 	s.data.Sessions = nil // invalidate all logins after replacing configuration
 	s.dirty = true
 	s.indexStale = true

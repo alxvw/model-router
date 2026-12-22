@@ -5163,7 +5163,7 @@ func TestConfigBackupExportImport(t *testing.T) {
 	if key.Last4 != "cret" {
 		t.Fatalf("seed key last4 = %q", key.Last4)
 	}
-	_, fullRouter, err := srcStore.AddRouter("src router", 50, 5, 0)
+	rk, fullRouter, err := srcStore.AddRouter("src router", 50, 5, 0)
 	if err != nil {
 		t.Fatalf("seed router: %v", err)
 	}
@@ -5171,7 +5171,11 @@ func TestConfigBackupExportImport(t *testing.T) {
 		t.Fatalf("seed account: %v", err)
 	}
 	srcStore.SetModelHidden("backup-model", true)
-	srcStore.RecordEvent(&Event{TS: time.Now().Unix(), Model: "source-model", Status: "ok"}, "", 5)
+	if _, msg := srcStore.ReserveRouter(hashKey(fullRouter), time.Now().Unix()); msg != "" {
+		t.Fatalf("seed router request reservation: %s", msg)
+	}
+	srcEventTS := time.Now().Unix() - 5
+	srcStore.RecordEvent(&Event{TS: srcEventTS, Model: "source-model", ActualModel: "gpt-4o-mini", Provider: "openrouter", RouterID: rk.ID, Status: "ok", PromptTokens: 2, CompTokens: 3, LatencyMS: 42}, rk.ID, 5)
 
 	operator := func(method, path string) (int, string) {
 		code, _, body := doReq(t, method, ts.URL+path, `{"password":"backup-pass-123"}`, nil, "backupuser", "backup-pass-1")
@@ -5217,10 +5221,11 @@ func TestConfigBackupExportImport(t *testing.T) {
 	if err := json.Unmarshal(plain, &decrypted); err != nil {
 		t.Fatalf("decrypted payload JSON: %v", err)
 	}
-	for _, excluded := range []string{"events", "sessions"} {
-		if _, ok := decrypted[excluded]; ok {
-			t.Fatalf("backup payload includes %s", excluded)
-		}
+	if _, ok := decrypted["sessions"]; ok {
+		t.Fatal("backup payload includes sessions")
+	}
+	if _, ok := decrypted["events"]; !ok {
+		t.Fatal("backup payload missing request events/statistics")
 	}
 	// Target instance has a different master key and existing runtime state.
 	dstPath := filepath.Join(t.TempDir(), "data.json")
@@ -5272,8 +5277,8 @@ func TestConfigBackupExportImport(t *testing.T) {
 	if !ok || snap.Secret != "sk-backup-secret" {
 		t.Fatalf("imported secret = %q, %v", snap.Secret, ok)
 	}
-	if rk, found := dstStore.routerByHash(hashKey(fullRouter)); !found || rk.Label != "src router" || rk.TokenLimit != 50 || rk.RequestLimit != 5 {
-		t.Fatalf("imported router key = %+v, %v", rk, found)
+	if importedRK, found := dstStore.routerByHash(hashKey(fullRouter)); !found || importedRK.Label != "src router" || importedRK.TokenLimit != 50 || importedRK.RequestLimit != 5 || importedRK.RequestsUsed != 1 || importedRK.TokensUsed != 5 {
+		t.Fatalf("imported router key = %+v, %v", importedRK, found)
 	}
 	accts := dstStore.AccountsList()
 	if len(accts) != 1 || accts[0].Username != "backupuser" {
@@ -5286,8 +5291,15 @@ func TestConfigBackupExportImport(t *testing.T) {
 		t.Fatalf("imported providers = %d", len(all))
 	}
 	evs := dstStore.EventsList()
-	if len(evs) != 1 || evs[0].Model != "old-model" {
-		t.Fatalf("imported events = %+v (target events should be kept, source excluded)", evs)
+	if len(evs) != 1 || evs[0].Model != "source-model" || evs[0].TS != srcEventTS || evs[0].RouterID != rk.ID {
+		t.Fatalf("imported events = %+v (backup request history should replace target history)", evs)
+	}
+	st := dstStore.Stats()
+	if st.TotalRequests != 1 || st.TotalTokens != 5 || len(st.Recent) != 1 || st.Recent[0].Model != "source-model" || len(st.ByModel) != 1 || st.ByModel[0].Name != "gpt-4o-mini" {
+		t.Fatalf("imported statistics = %+v", st)
+	}
+	if code, _, body := doReq(t, http.MethodGet, tsDst.URL+"/api/requests", "", nil, "admin", "bootstrap-secret-2"); code != 200 || !strings.Contains(body, "source-model") {
+		t.Fatalf("imported /api/requests = %d %q", code, body)
 	}
 	if code, _, body := doReq(t, http.MethodGet, tsDst.URL+"/api/me", "", nil, "backupuser", "backup-pass-1"); code != 200 || !strings.Contains(body, `"username":"backupuser"`) {
 		t.Fatalf("imported account login = %d %q", code, body)

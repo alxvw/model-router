@@ -840,7 +840,7 @@ try {
     <div class="block" id="settingsConfigBlock" hidden>
       <div class="block-head"><h2>Configuration backup</h2><p class="note">Admin only</p></div>
       <div class="block-body">
-        <p class="hint">Export includes custom providers, provider keys (including API keys), router keys, accounts, and hidden models. It does not include request history or sessions. Import replaces the configuration on this instance. Keep the password safe — it cannot be recovered if lost.</p>
+        <p class="hint">Export includes custom providers, provider keys (including API keys), router keys, accounts, hidden models, usage statistics, and request history (metadata only). It does not include sessions. Import replaces the configuration and request history on this instance. Keep the password safe — it cannot be recovered if lost.</p>
         <div class="form-actions">
           <button type="button" class="btn primary" id="exportConfigBtn">Export configuration</button>
           <button type="button" class="btn danger" id="importConfigBtn">Import configuration</button>
@@ -2417,13 +2417,13 @@ $("importConfigBtn").addEventListener("click", () => {
 $("importConfigFile").addEventListener("change", async () => {
   const file = $("importConfigFile").files && $("importConfigFile").files[0];
   if (!file) return;
-  if (file.size > 8 * 1024 * 1024) { toast("Backup file is too large (max 8 MB).", "error"); return; }
+  if (file.size > 32 * 1024 * 1024) { toast("Backup file is too large (max 32 MB).", "error"); return; }
   let text;
   try { text = await file.text(); }
   catch (err) { toast("Could not read the selected file.", "error"); return; }
   const pw = await promptBackupPassword({
     title: "Import configuration",
-    message: `Import “${file.name}” with the password used when it was exported? This replaces custom providers, provider keys, router keys, accounts, and hidden models. You may need to sign in again.`,
+    message: `Import “${file.name}” with the password used when it was exported? This replaces custom providers, provider keys, router keys, accounts, hidden models, usage statistics, and request history. You may need to sign in again.`,
     label: "Backup password",
     confirmText: "Import",
     minLen: 1,

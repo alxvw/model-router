@@ -277,9 +277,11 @@ attribution; both files are embedded and served at `/license` and
   page) are password-encrypted JSON (AES-256-GCM with a PBKDF2-HMAC-SHA256 key,
   version 2; legacy v1 SHA-256 backups still decrypt; password min 12 chars).
   Payload includes provider secrets (re-encrypted under the target instance's
-  master key on import), router key hashes, account password hashes and hidden
-  models; excludes request events and sessions; import clears all sessions and
-  rejects invalid roles/invalid KDF metadata.
+  master key on import), router key hashes, account password hashes, hidden
+  models and request events/history metadata (payload version 2; legacy
+  version 1 backups keep existing target events); excludes sessions. Import
+  replaces statistics/events in v2, clears all sessions and rejects invalid
+  roles/invalid KDF metadata.
 - Writes are throttled: the background flusher runs every `FLUSH_INTERVAL`
   (default 15m) and only writes when dirty; key/account/provider/config CRUD
   and startup migrations call `Flush()` synchronously, and graceful shutdown
