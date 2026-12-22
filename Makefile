@@ -2,12 +2,12 @@ APP := modelrouter
 GOFLAGS := -trimpath
 LDFLAGS := -s -w
 
-.PHONY: build pi3 pi4 test run clean
+.PHONY: build armv7 arm64 test run clean
 build: ## native static binary
 	CGO_ENABLED=0 go build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o $(APP) .
-pi3: ## Raspberry Pi 3 (32-bit, ARMv7)
+armv7: ## 32-bit Linux ARMv7 cross-compile
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o $(APP)-linux-armv7 .
-pi4: ## Raspberry Pi 4/5 (64-bit)
+arm64: ## 64-bit Linux ARM64 cross-compile
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build $(GOFLAGS) -ldflags "$(LDFLAGS)" -o $(APP)-linux-arm64 .
 test:
 	go test ./...

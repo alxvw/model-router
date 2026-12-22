@@ -193,7 +193,7 @@ func newTransport(headerTimeout time.Duration) *http.Transport {
 		IdleConnTimeout:       120 * time.Second,
 		ResponseHeaderTimeout: headerTimeout,
 		ForceAttemptHTTP2:     true, // multiplex concurrent TLS requests where supported
-		DisableCompression:    true, // CPU on Pi > bandwidth saving locally
+		DisableCompression:    true, // CPU on low-power hardware > bandwidth saving locally
 	}
 }
 

@@ -3,14 +3,14 @@
 Single-binary Go app (stdlib only, no dependencies) that pools provider API keys
 behind one OpenAI-compatible `/v1` router key, with Anthropic + SystemOne
 translation, an embedded web UI, and an embedded MCP server. Designed to run
-well on a Raspberry Pi 3/4: keep it dependency-free, allocation-light, and
-SD-card friendly.
+well on low-power ARM/Linux hardware: keep it dependency-free,
+allocation-light, and storage-friendly.
 
 ## Commands
 
 ```sh
 make build        # native binary ./modelrouter
-make pi3 / pi4    # cross-compile ARM binaries
+make armv7 / arm64 # cross-compile ARM Linux binaries
 go test ./...     # fake-upstream tests (add tests here for new behavior)
 go test -race ./... && go vet ./... && gofmt -w .
 ./modelrouter      # http://<LAN-IP>:8471 (printed at startup)
@@ -261,7 +261,7 @@ attribution; both files are embedded and served at `/license` and
 
 ## Conventions
 
-- Stdlib only — no new dependencies without a strong reason (Pi footprint).
+- Stdlib only — no new dependencies without a strong reason (small footprint).
 - `gofmt` everything; keep handlers thin, put state logic in `store.go`.
 - New endpoints: register in `route()`/`handleV1`, respect the API's error
   shape and auth domain, add a fake-upstream test in `main_test.go`.

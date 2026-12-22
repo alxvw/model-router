@@ -5,8 +5,8 @@ providers behind a single router key and a single OpenAI-compatible endpoint.
 Ask for `model-router` and it picks the best healthy model; ask for a specific
 model and it fails over across every key/provider offering it. Includes an
 embedded web console, Anthropic/Responses/SystemOne translation, and an MCP
-server. Built for Raspberry Pi 3/4: stdlib-only Go, one static binary, no
-database server, no CDN assets, coalesced SD-card-friendly writes.
+server. Built for low-power devices and small deployments: stdlib-only Go,
+one static binary, no database server, no CDN assets, coalesced writes.
 
 ## Quick start
 
@@ -266,7 +266,7 @@ TokenRouter.io `https://api.tokenrouter.io/v1`, Zhipu international
 ## Deployment
 
 ```sh
-make pi3 pi4    # modelrouter-linux-armv7 / modelrouter-linux-arm64
+make armv7 arm64  # modelrouter-linux-armv7 / modelrouter-linux-arm64
 ```
 
 - **Systemd:** use the generic `model-router.service` template (creates/runs as
@@ -281,7 +281,7 @@ make pi3 pi4    # modelrouter-linux-armv7 / modelrouter-linux-arm64
 ## Development
 
 ```sh
-make build / pi3 / pi4
+make build        # or: make armv7 / arm64 for cross-compiled ARM Linux binaries
 go test -race ./... && go vet ./... && gofmt -w .
 ```
 
