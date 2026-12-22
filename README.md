@@ -285,8 +285,8 @@ Everything is embedded in the binary — `ui.html`, `login.html`, `favicon.svg`,
 
 83 built-in OpenAI-compatible providers (alphabetical; custom providers appear
 last). Built-ins are public non-local providers with concrete base URLs;
-several require account verification/card checks and OVHcloud/LLM7.io also work
-keyless. **API keys are optional**; since catalogs/free tiers change,
+several require account verification/card checks. **API keys are optional**;
+since catalogs/free tiers change,
 probe/verify decides what works. Per-key base URL overrides are supported (e.g.
 TokenRouter.io `https://api.tokenrouter.io/v1`, Zhipu international
 `https://api.z.ai/api/paas/v4`, Kilo newer `https://api.kilo.ai/api/gateway`).
