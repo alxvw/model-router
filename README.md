@@ -85,7 +85,7 @@ reverse proxy. To build locally instead, run
 ### Run the binary
 
 ```sh
-make build       # or: go build -o modelrouter .
+make build       # native build (or: make amd64 / armv7 / arm64)
 ./modelrouter    # http://127.0.0.1:8471 by default; prints the URL (data: ./data)
 ```
 
@@ -398,7 +398,7 @@ TokenRouter.io `https://api.tokenrouter.io/v1`, Zhipu international
 ## Deployment
 
 ```sh
-make armv7 arm64  # modelrouter-linux-armv7 / modelrouter-linux-arm64
+make              # native; cross-compile: amd64 / armv7 / arm64
 ```
 
 - **Systemd:** create a system user/group `modelrouter` first, then use the
@@ -429,7 +429,7 @@ make armv7 arm64  # modelrouter-linux-armv7 / modelrouter-linux-arm64
 ## Development
 
 ```sh
-make build        # or: make armv7 / arm64 for cross-compiled ARM Linux binaries
+make build        # or: make amd64 / armv7 / arm64 for cross-compiled Linux binaries
 go test -race ./... && go vet ./... && gofmt -w .
 ```
 

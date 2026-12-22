@@ -12,6 +12,7 @@ bootstrap-password.txt
 
 # Built binaries
 /modelrouter
+/modelrouter-linux-amd64
 /modelrouter-linux-armv7
 /modelrouter-linux-arm64
 /dist/

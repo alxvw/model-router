@@ -10,7 +10,7 @@ allocation-light, and storage-friendly.
 
 ```sh
 make build        # native binary ./modelrouter
-make armv7 / arm64 # cross-compile ARM Linux binaries
+make amd64 / armv7 / arm64 # cross-compile Linux binaries
 go test ./...     # fake-upstream tests (add tests here for new behavior)
 go test -race ./... && go vet ./... && gofmt -w .
 ./modelrouter      # http://127.0.0.1:8471 by default (prints the URL)
