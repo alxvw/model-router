@@ -1,12 +1,33 @@
 # Model Router
 
+> [!WARNING]
+> **This entire project is fully vibecoded slop.** It was produced almost
+> entirely by AI coding agents with minimal human review. Expect bugs, security
+> flaws, and questionable design choices. Audit and test it thoroughly before
+> trusting it with real API keys, private data, or production traffic. Use at
+> your own risk.
+
 One dependency-free Go binary that pools API keys from many OpenAI-compatible
 providers behind a single router key and a single OpenAI-compatible endpoint.
 Ask for `model-router` and it picks the best healthy model; ask for a specific
 model and it fails over across every key/provider offering it. Includes an
 embedded web console, Anthropic/Responses/SystemOne translation, and an MCP
-server. Built for low-power devices and small deployments: stdlib-only Go,
-one static binary, no database server, no CDN assets, coalesced writes.
+server. Built for low-power devices and small deployments: stdlib-only Go, one
+static binary, no database server, no CDN assets, coalesced writes.
+
+## Contents
+
+- [Quick start](#quick-start)
+- [API](#api)
+- [Routing, benchmarks, thinking](#routing-benchmarks-thinking)
+- [Web UI](#web-ui)
+- [Limits, probing & verification](#limits-probing--verification)
+- [Security](#security)
+- [Providers](#providers)
+- [Configuration](#configuration)
+- [Deployment](#deployment)
+- [Development](#development)
+- [License](#license)
 
 ## Quick start
 
@@ -112,8 +133,8 @@ Everything is embedded in the binary — `ui.html`, `login.html`, `favicon.svg`,
 - **Playground:** searchable model dropdown + Thinking mode; sends as the
   signed-in user.
 - **Appearance & Theme:** separate **Auto / Light / Dark** setting and themes
-  **Classic, Gruvbox, Liquid Glass, Material 3**, plus browser-local **custom
-  themes** (base style + light/dark color overrides). Liquid Glass uses plain
+  **Classic, Gruvbox, Glass, Material 3**, plus browser-local **custom
+  themes** (base style + light/dark color overrides). Glass uses plain
   CSS `backdrop-filter: blur(...)`; all dropdowns are custom searchable HTML
   comboboxes, not native browser selects. Applied before first paint; subtle
   motion disabled under `prefers-reduced-motion`.

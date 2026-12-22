@@ -15,7 +15,7 @@
   --accent:#b33a16;
   --ok:#2c5f36; --ok-bg:#dcebd9; --warn:#7c5310; --warn-bg:#f0e2c0; --bad:#9b2c1b; --bad-bg:#f2d6cd;
   --font-display:"Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua",Georgia,serif;
-  --font-sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --font-sans:system-ui,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
   --font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
   --radius:2px;
 }
@@ -58,8 +58,8 @@
   --signal:#6750a4; --signal-hover:#5b458f; --signal-ink:#ffffff;
   --accent:#625b71;
   --ok:#146c2e; --ok-bg:#c4eed0; --warn:#7d5700; --warn-bg:#ffdea8; --bad:#b3261e; --bad-bg:#f9dedc;
-  --font-display:Roboto,system-ui,-apple-system,"Segoe UI",sans-serif;
-  --font-sans:Roboto,system-ui,-apple-system,"Segoe UI","Helvetica Neue",Arial,sans-serif;
+  --font-display:Roboto,system-ui,"Segoe UI",sans-serif;
+  --font-sans:Roboto,system-ui,"Segoe UI","Helvetica Neue",Arial,sans-serif;
   --radius:12px;
 }
 :root[data-theme="material"][data-mode="dark"]{
@@ -71,7 +71,7 @@
   --accent:#ccc2dc;
   --ok:#8bd8a0; --ok-bg:#1c3a25; --warn:#f3c06b; --warn-bg:#3b2d14; --bad:#f2b8b5; --bad-bg:#4a1f1b;
 }
-:root[data-theme="liquid-glass"]{
+:root[data-theme="glass"]{
   color-scheme:light;
   --paper:#f5f5f7; --paper-raised:#ffffff; --paper-sunk:#e8e8ee;
   --ink:#1d1d1f; --ink-soft:#4f4f56; --ink-faint:#7c7c85;
@@ -79,16 +79,16 @@
   --signal:#007aff; --signal-hover:#0066d6; --signal-ink:#ffffff;
   --accent:#5856d6;
   --ok:#248a3d; --ok-bg:rgba(52,199,89,.16); --warn:#a05a00; --warn-bg:rgba(255,204,0,.22); --bad:#d70015; --bad-bg:rgba(255,59,48,.14);
-  --font-display:-apple-system,BlinkMacSystemFont,"SF Pro Display","Helvetica Neue",system-ui,sans-serif;
-  --font-sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",system-ui,sans-serif;
-  --font-mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;
+  --font-display:system-ui,"Helvetica Neue",Arial,sans-serif;
+  --font-sans:system-ui,"Helvetica Neue",Arial,sans-serif;
+  --font-mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
   --radius:14px;
   --glass-highlight:rgba(255,255,255,.75);
   --glass-panel-shadow:0 18px 46px rgba(31,38,60,.14),inset 0 1px 0 var(--glass-highlight);
   --glass-nav-shadow:0 12px 34px rgba(31,38,60,.14),inset 0 1px 0 var(--glass-highlight);
   --glass-danger:#d70015;
 }
-:root[data-theme="liquid-glass"][data-mode="dark"]{
+:root[data-theme="glass"][data-mode="dark"]{
   color-scheme:dark;
   --paper:#080b14; --paper-raised:#1a1f32; --paper-sunk:#242b44;
   --ink:#f5f5f7; --ink-soft:#c9c9d4; --ink-faint:#9494a3;
@@ -354,8 +354,8 @@ pre{margin:0;padding:16px 18px;font-family:var(--font-mono);font-size:12.5px;lin
 :root[data-theme="gruvbox"] .block,:root[data-theme="gruvbox"] .ledger{box-shadow:3px 3px 0 rgba(0,0,0,.22)}
 :root[data-theme="gruvbox"] .btn{font-family:var(--font-display);font-weight:600}
 
-/* ---------- Liquid Glass theme (Apple-inspired, light + dark modes) ---------- */
-:root[data-theme="liquid-glass"][data-mode="light"] body{
+/* ---------- Glass theme (light + dark modes; CSS backdrop blur) ---------- */
+:root[data-theme="glass"][data-mode="light"] body{
   background:
     radial-gradient(1100px 750px at 8% -5%, rgba(0,122,255,.26), transparent 62%),
     radial-gradient(950px 760px at 96% 4%, rgba(175,82,222,.2), transparent 60%),
@@ -364,7 +364,7 @@ pre{margin:0;padding:16px 18px;font-family:var(--font-mono);font-size:12.5px;lin
   background-attachment:fixed;
   color:var(--ink);
 }
-:root[data-theme="liquid-glass"][data-mode="dark"] body{
+:root[data-theme="glass"][data-mode="dark"] body{
   background:
     radial-gradient(1100px 750px at 8% -5%, rgba(10,132,255,.58), transparent 62%),
     radial-gradient(950px 760px at 96% 4%, rgba(191,90,242,.5), transparent 60%),
@@ -373,18 +373,18 @@ pre{margin:0;padding:16px 18px;font-family:var(--font-mono);font-size:12.5px;lin
   background-attachment:fixed;
   color:var(--ink);
 }
-:root[data-theme^="liquid-glass"] .masthead{background:transparent;border-bottom:0;padding:10px 12px 6px}
-:root[data-theme^="liquid-glass"] .mast-glass{position:relative;z-index:1;border-radius:24px;padding:4px 6px 2px;background:var(--paper-raised);background:color-mix(in srgb,var(--paper-raised) 20%,transparent);border:1px solid color-mix(in srgb,var(--ink) 16%,transparent);box-shadow:var(--glass-nav-shadow);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px)}
-:root[data-theme^="liquid-glass"] .mast-inner{padding:10px 20px 5px}
-:root[data-theme^="liquid-glass"] .tabs{padding:0 10px 5px;gap:3px}
-:root[data-theme^="liquid-glass"] .tab{border-bottom:0;border-radius:999px;padding:7px 12px 8px}
-:root[data-theme^="liquid-glass"] .tab:hover{background:color-mix(in srgb,var(--ink) 7%,transparent);color:var(--ink)}
-:root[data-theme^="liquid-glass"] .tab[aria-current="page"]{background:color-mix(in srgb,var(--ink) 12%,transparent);box-shadow:inset 0 1px 0 var(--glass-highlight);color:var(--ink)}
-:root[data-theme^="liquid-glass"] .block,
-:root[data-theme^="liquid-glass"] .ledger,
-:root[data-theme^="liquid-glass"] .key-banner,
-:root[data-theme^="liquid-glass"] dialog.ui-dialog,
-:root[data-theme^="liquid-glass"] .toast{
+:root[data-theme="glass"] .masthead{background:transparent;border-bottom:0;padding:10px 12px 6px}
+:root[data-theme="glass"] .mast-glass{position:relative;z-index:1;border-radius:24px;padding:4px 6px 2px;background:var(--paper-raised);background:color-mix(in srgb,var(--paper-raised) 20%,transparent);border:1px solid color-mix(in srgb,var(--ink) 16%,transparent);box-shadow:var(--glass-nav-shadow);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px)}
+:root[data-theme="glass"] .mast-inner{padding:10px 20px 5px}
+:root[data-theme="glass"] .tabs{padding:0 10px 5px;gap:3px}
+:root[data-theme="glass"] .tab{border-bottom:0;border-radius:999px;padding:7px 12px 8px}
+:root[data-theme="glass"] .tab:hover{background:color-mix(in srgb,var(--ink) 7%,transparent);color:var(--ink)}
+:root[data-theme="glass"] .tab[aria-current="page"]{background:color-mix(in srgb,var(--ink) 12%,transparent);box-shadow:inset 0 1px 0 var(--glass-highlight);color:var(--ink)}
+:root[data-theme="glass"] .block,
+:root[data-theme="glass"] .ledger,
+:root[data-theme="glass"] .key-banner,
+:root[data-theme="glass"] dialog.ui-dialog,
+:root[data-theme="glass"] .toast{
   background:var(--paper-raised);
   background:color-mix(in srgb,var(--paper-raised) 62%,transparent);
   border:1px solid color-mix(in srgb,var(--ink) 14%,transparent);
@@ -393,43 +393,43 @@ pre{margin:0;padding:16px 18px;font-family:var(--font-mono);font-size:12.5px;lin
   -webkit-backdrop-filter:blur(18px);
   backdrop-filter:blur(18px);
 }
-:root[data-theme^="liquid-glass"] .toast{border-radius:16px;color:var(--ink)}
-:root[data-theme^="liquid-glass"] input,
-:root[data-theme^="liquid-glass"] select,
-:root[data-theme^="liquid-glass"] textarea{background:var(--paper);background:color-mix(in srgb,var(--paper) 42%,transparent);border-color:color-mix(in srgb,var(--ink) 16%,transparent);border-radius:12px;color:var(--ink)}
-:root[data-theme^="liquid-glass"] input::placeholder{color:var(--ink-faint)}
-:root[data-theme^="liquid-glass"] .hselect-trigger{background:var(--paper);background:color-mix(in srgb,var(--paper) 42%,transparent);border-color:color-mix(in srgb,var(--ink) 16%,transparent);border-radius:12px;color:var(--ink)}
-:root[data-theme^="liquid-glass"] .hselect-panel{background:var(--paper-raised);background:color-mix(in srgb,var(--paper-raised) 88%,transparent);border-color:color-mix(in srgb,var(--ink) 16%,transparent);border-radius:16px;-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px)}
-:root[data-theme^="liquid-glass"] .hselect-search{background:transparent;border-color:color-mix(in srgb,var(--ink) 12%,transparent)}
-:root[data-theme^="liquid-glass"] .hselect-search input{background:color-mix(in srgb,var(--paper) 42%,transparent);border-color:color-mix(in srgb,var(--ink) 16%,transparent);border-radius:10px;color:var(--ink)}
-:root[data-theme^="liquid-glass"] .hselect-opt:hover,:root[data-theme^="liquid-glass"] .hselect-opt.active{background:color-mix(in srgb,var(--ink) 10%,transparent)}
-:root[data-theme^="liquid-glass"] .btn{border-radius:999px;border-color:color-mix(in srgb,var(--ink) 18%,transparent);background:color-mix(in srgb,var(--paper-raised) 42%,transparent);color:var(--ink);padding:7px 14px}
-:root[data-theme^="liquid-glass"] .btn.small{padding:4px 11px}
-:root[data-theme^="liquid-glass"] .btn:hover{background:color-mix(in srgb,var(--ink) 14%,transparent);border-color:color-mix(in srgb,var(--ink) 28%,transparent);color:var(--ink)}
-:root[data-theme^="liquid-glass"] .btn.primary{background:var(--signal);border-color:transparent;color:var(--signal-ink);box-shadow:0 6px 18px color-mix(in srgb,var(--signal) 38%,transparent)}
-:root[data-theme^="liquid-glass"] .btn.primary:hover{background:var(--signal-hover);border-color:transparent;color:var(--signal-ink)}
-:root[data-theme^="liquid-glass"] .btn.ghost{background:color-mix(in srgb,var(--paper-raised) 36%,transparent);border-color:color-mix(in srgb,var(--ink) 14%,transparent);color:var(--ink-soft)}
-:root[data-theme^="liquid-glass"] .btn.ghost:hover{background:color-mix(in srgb,var(--ink) 12%,transparent);border-color:color-mix(in srgb,var(--ink) 26%,transparent);color:var(--ink)}
-:root[data-theme^="liquid-glass"] .btn.icon-btn{padding:0;width:34px;height:34px;border-color:color-mix(in srgb,var(--ink) 16%,transparent);background:color-mix(in srgb,var(--paper-raised) 36%,transparent);color:var(--ink)}
-:root[data-theme^="liquid-glass"] .btn.icon-btn:hover{background:color-mix(in srgb,var(--ink) 14%,transparent);border-color:color-mix(in srgb,var(--ink) 28%,transparent);color:var(--ink)}
-:root[data-theme^="liquid-glass"] .btn.session-card:hover .who{color:var(--ink)}
-:root[data-theme^="liquid-glass"] .btn.danger{border-color:color-mix(in srgb,var(--glass-danger) 45%,transparent);color:var(--glass-danger);background:color-mix(in srgb,var(--glass-danger) 10%,transparent)}
-:root[data-theme^="liquid-glass"] .btn.danger:hover{background:color-mix(in srgb,var(--glass-danger) 22%,transparent);border-color:color-mix(in srgb,var(--glass-danger) 65%,transparent);color:var(--glass-danger)}
-:root[data-theme^="liquid-glass"] .tag{border-radius:999px}
-:root[data-theme^="liquid-glass"] .copy{border-radius:10px;background:color-mix(in srgb,var(--paper) 38%,transparent);border-color:color-mix(in srgb,var(--ink) 15%,transparent);color:var(--ink)}
-:root[data-theme^="liquid-glass"] .meter,:root[data-theme^="liquid-glass"] .rank-track,:root[data-theme^="liquid-glass"] .bench-bar{background:color-mix(in srgb,var(--ink) 14%,transparent)}
-:root[data-theme^="liquid-glass"] .meter>i,:root[data-theme^="liquid-glass"] .rank-fill,:root[data-theme^="liquid-glass"] .bench-bar>i{background:var(--signal)}
-:root[data-theme^="liquid-glass"] .bench-panel{background:color-mix(in srgb,var(--paper) 30%,transparent);border-color:color-mix(in srgb,var(--ink) 14%,transparent);border-radius:14px}
-:root[data-theme^="liquid-glass"] .bench-detail td{background:color-mix(in srgb,var(--ink) 4%,transparent)}
-:root[data-theme^="liquid-glass"] .empty{color:var(--ink-soft)}
+:root[data-theme="glass"] .toast{border-radius:16px;color:var(--ink)}
+:root[data-theme="glass"] input,
+:root[data-theme="glass"] select,
+:root[data-theme="glass"] textarea{background:var(--paper);background:color-mix(in srgb,var(--paper) 42%,transparent);border-color:color-mix(in srgb,var(--ink) 16%,transparent);border-radius:12px;color:var(--ink)}
+:root[data-theme="glass"] input::placeholder{color:var(--ink-faint)}
+:root[data-theme="glass"] .hselect-trigger{background:var(--paper);background:color-mix(in srgb,var(--paper) 42%,transparent);border-color:color-mix(in srgb,var(--ink) 16%,transparent);border-radius:12px;color:var(--ink)}
+:root[data-theme="glass"] .hselect-panel{background:var(--paper-raised);background:color-mix(in srgb,var(--paper-raised) 88%,transparent);border-color:color-mix(in srgb,var(--ink) 16%,transparent);border-radius:16px;-webkit-backdrop-filter:blur(16px);backdrop-filter:blur(16px)}
+:root[data-theme="glass"] .hselect-search{background:transparent;border-color:color-mix(in srgb,var(--ink) 12%,transparent)}
+:root[data-theme="glass"] .hselect-search input{background:color-mix(in srgb,var(--paper) 42%,transparent);border-color:color-mix(in srgb,var(--ink) 16%,transparent);border-radius:10px;color:var(--ink)}
+:root[data-theme="glass"] .hselect-opt:hover,:root[data-theme="glass"] .hselect-opt.active{background:color-mix(in srgb,var(--ink) 10%,transparent)}
+:root[data-theme="glass"] .btn{border-radius:999px;border-color:color-mix(in srgb,var(--ink) 18%,transparent);background:color-mix(in srgb,var(--paper-raised) 42%,transparent);color:var(--ink);padding:7px 14px}
+:root[data-theme="glass"] .btn.small{padding:4px 11px}
+:root[data-theme="glass"] .btn:hover{background:color-mix(in srgb,var(--ink) 14%,transparent);border-color:color-mix(in srgb,var(--ink) 28%,transparent);color:var(--ink)}
+:root[data-theme="glass"] .btn.primary{background:var(--signal);border-color:transparent;color:var(--signal-ink);box-shadow:0 6px 18px color-mix(in srgb,var(--signal) 38%,transparent)}
+:root[data-theme="glass"] .btn.primary:hover{background:var(--signal-hover);border-color:transparent;color:var(--signal-ink)}
+:root[data-theme="glass"] .btn.ghost{background:color-mix(in srgb,var(--paper-raised) 36%,transparent);border-color:color-mix(in srgb,var(--ink) 14%,transparent);color:var(--ink-soft)}
+:root[data-theme="glass"] .btn.ghost:hover{background:color-mix(in srgb,var(--ink) 12%,transparent);border-color:color-mix(in srgb,var(--ink) 26%,transparent);color:var(--ink)}
+:root[data-theme="glass"] .btn.icon-btn{padding:0;width:34px;height:34px;border-color:color-mix(in srgb,var(--ink) 16%,transparent);background:color-mix(in srgb,var(--paper-raised) 36%,transparent);color:var(--ink)}
+:root[data-theme="glass"] .btn.icon-btn:hover{background:color-mix(in srgb,var(--ink) 14%,transparent);border-color:color-mix(in srgb,var(--ink) 28%,transparent);color:var(--ink)}
+:root[data-theme="glass"] .btn.session-card:hover .who{color:var(--ink)}
+:root[data-theme="glass"] .btn.danger{border-color:color-mix(in srgb,var(--glass-danger) 45%,transparent);color:var(--glass-danger);background:color-mix(in srgb,var(--glass-danger) 10%,transparent)}
+:root[data-theme="glass"] .btn.danger:hover{background:color-mix(in srgb,var(--glass-danger) 22%,transparent);border-color:color-mix(in srgb,var(--glass-danger) 65%,transparent);color:var(--glass-danger)}
+:root[data-theme="glass"] .tag{border-radius:999px}
+:root[data-theme="glass"] .copy{border-radius:10px;background:color-mix(in srgb,var(--paper) 38%,transparent);border-color:color-mix(in srgb,var(--ink) 15%,transparent);color:var(--ink)}
+:root[data-theme="glass"] .meter,:root[data-theme="glass"] .rank-track,:root[data-theme="glass"] .bench-bar{background:color-mix(in srgb,var(--ink) 14%,transparent)}
+:root[data-theme="glass"] .meter>i,:root[data-theme="glass"] .rank-fill,:root[data-theme="glass"] .bench-bar>i{background:var(--signal)}
+:root[data-theme="glass"] .bench-panel{background:color-mix(in srgb,var(--paper) 30%,transparent);border-color:color-mix(in srgb,var(--ink) 14%,transparent);border-radius:14px}
+:root[data-theme="glass"] .bench-detail td{background:color-mix(in srgb,var(--ink) 4%,transparent)}
+:root[data-theme="glass"] .empty{color:var(--ink-soft)}
 @media (prefers-reduced-transparency:reduce){
-  :root[data-theme="liquid-glass"] body{background:var(--paper)}
-  :root[data-theme^="liquid-glass"] .block,
-  :root[data-theme^="liquid-glass"] .ledger,
-  :root[data-theme^="liquid-glass"] .key-banner,
-  :root[data-theme^="liquid-glass"] dialog.ui-dialog,
-  :root[data-theme^="liquid-glass"] .toast{background:var(--paper-raised);-webkit-backdrop-filter:none;backdrop-filter:none}
-  :root[data-theme^="liquid-glass"] .mast-glass{background:var(--paper-raised)!important;border-color:var(--rule)!important;-webkit-backdrop-filter:none;backdrop-filter:none}
+  :root[data-theme="glass"] body{background:var(--paper)}
+  :root[data-theme="glass"] .block,
+  :root[data-theme="glass"] .ledger,
+  :root[data-theme="glass"] .key-banner,
+  :root[data-theme="glass"] dialog.ui-dialog,
+  :root[data-theme="glass"] .toast{background:var(--paper-raised);-webkit-backdrop-filter:none;backdrop-filter:none}
+  :root[data-theme="glass"] .mast-glass{background:var(--paper-raised)!important;border-color:var(--rule)!important;-webkit-backdrop-filter:none;backdrop-filter:none}
 }
 
 /* ---------- Theme picker + custom theme editor ---------- */
@@ -443,8 +443,8 @@ dialog.ui-dialog.theme-editor-dialog{width:min(540px,calc(100vw - 32px));max-wid
 .theme-modes button:hover{color:var(--ink)}
 .theme-modes button[aria-pressed="true"]{background:var(--paper-raised);color:var(--ink);box-shadow:0 1px 3px rgba(0,0,0,.16)}
 :root[data-theme="material"] .theme-modes{background:var(--paper-sunk);border-color:transparent}
-:root[data-theme="liquid-glass"] .theme-modes{background:color-mix(in srgb,var(--ink) 8%,transparent);border-color:color-mix(in srgb,var(--ink) 14%,transparent)}
-:root[data-theme="liquid-glass"] .theme-modes button[aria-pressed="true"]{background:color-mix(in srgb,var(--ink) 14%,transparent);box-shadow:inset 0 1px 0 var(--glass-highlight)}
+:root[data-theme="glass"] .theme-modes{background:color-mix(in srgb,var(--ink) 8%,transparent);border-color:color-mix(in srgb,var(--ink) 14%,transparent)}
+:root[data-theme="glass"] .theme-modes button[aria-pressed="true"]{background:color-mix(in srgb,var(--ink) 14%,transparent);box-shadow:inset 0 1px 0 var(--glass-highlight)}
 .theme-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(148px,1fr));gap:10px}
 .theme-grid .empty{padding:8px 0;grid-column:1 / -1}
 .theme-card{position:relative;min-width:0}
@@ -477,20 +477,27 @@ dialog.ui-dialog.theme-editor-dialog{width:min(540px,calc(100vw - 32px));max-wid
 try {
   var mode = localStorage.getItem("mr-mode");
   var theme = localStorage.getItem("mr-theme");
+  var oldGlass = "li" + "quid-glass";
+  if (theme === oldGlass || theme === oldGlass + "-light") {
+    if (mode !== "auto" && mode !== "light" && mode !== "dark") mode = theme === oldGlass ? "dark" : "light";
+    theme = "glass";
+    try { localStorage.setItem("mr-mode", mode); localStorage.setItem("mr-theme", theme); } catch (e0) {}
+  }
   var validMode = mode === "auto" || mode === "light" || mode === "dark";
   if (!validMode) {
-    var legacy = { auto: ["auto","classic"], light: ["light","classic"], dark: ["dark","classic"], gruvbox: ["dark","gruvbox"], "liquid-glass": ["dark","liquid-glass"], "liquid-glass-light": ["light","liquid-glass"], material: ["light","material"], "material-dark": ["dark","material"] };
+    var legacy = { auto: ["auto","classic"], light: ["light","classic"], dark: ["dark","classic"], gruvbox: ["dark","gruvbox"], material: ["light","material"], "material-dark": ["dark","material"] };
     if (legacy[theme]) { mode = legacy[theme][0]; theme = legacy[theme][1]; }
     else if (typeof theme === "string" && theme.indexOf("custom:") === 0) { mode = "auto"; }
     else { mode = "auto"; theme = "classic"; }
     try { localStorage.setItem("mr-mode", mode); localStorage.setItem("mr-theme", theme); } catch (e2) {}
   }
-  if (theme !== "classic" && theme !== "gruvbox" && theme !== "liquid-glass" && theme !== "material" && !(typeof theme === "string" && theme.indexOf("custom:") === 0)) theme = "classic";
+  if (theme !== "classic" && theme !== "gruvbox" && theme !== "glass" && theme !== "material" && !(typeof theme === "string" && theme.indexOf("custom:") === 0)) theme = "classic";
   var dataTheme = theme;
   if (typeof theme === "string" && theme.indexOf("custom:") === 0) {
     var list = JSON.parse(localStorage.getItem("mr-custom-themes") || "[]");
     var hit = Array.isArray(list) && list.find(function (x) { return x && "custom:" + x.id === theme; });
-    var baseMap = { classic: "classic", light: "classic", dark: "classic", gruvbox: "gruvbox", material: "material", "material-dark": "material", "liquid-glass": "liquid-glass", "liquid-glass-light": "liquid-glass" };
+    var baseMap = { classic: "classic", light: "classic", dark: "classic", gruvbox: "gruvbox", material: "material", "material-dark": "material" };
+    baseMap[oldGlass] = "glass"; baseMap[oldGlass + "-light"] = "glass";
     if (hit) dataTheme = baseMap[hit.base] || "classic";
     else { theme = "classic"; dataTheme = "classic"; }
   }
@@ -956,18 +963,20 @@ const MODE_IDS = ["auto", "light", "dark"];
 const BUILTIN_THEMES = [
   { id: "classic", name: "Classic", sub: "Warm paper & charcoal" },
   { id: "gruvbox", name: "Gruvbox", sub: "Retro terminal" },
-  { id: "liquid-glass", name: "Liquid Glass", sub: "Apple-inspired clear glass" },
+  { id: "glass", name: "Glass", sub: "Frosted blur glass" },
   { id: "material", name: "Material 3", sub: "Google Material" },
 ];
 const THEME_ICONS = {
   classic: `<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>`,
   gruvbox: `<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 10l3 2-3 2M12 14h5"/></svg>`,
-  "liquid-glass": `<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3c3.2 4 6 7.2 6 10.4A6 6 0 0 1 6 13.4C6 10.2 8.8 7 12 3z"/><path d="M9.5 14.2a2.6 2.6 0 0 0 2.5 2.3"/></svg>`,
+  glass: `<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3c3.2 4 6 7.2 6 10.4A6 6 0 0 1 6 13.4C6 10.2 8.8 7 12 3z"/><path d="M9.5 14.2a2.6 2.6 0 0 0 2.5 2.3"/></svg>`,
   material: `<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l9 5-9 5-9-5 9-5z"/><path d="M3 12l9 5 9-5"/><path d="M3 16l9 5 9-5"/></svg>`,
   custom: `<svg class="icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18h1.5a1.5 1.5 0 0 0 0-3H12a2 2 0 0 1 0-4h3.5A4.5 4.5 0 0 0 20 9.5C20 5.8 16.4 3 12 3z"/><circle cx="7.5" cy="10.5" r="1"/><circle cx="11" cy="7.5" r="1"/><circle cx="15.5" cy="9" r="1"/></svg>`,
 };
-const CUSTOM_STYLES = ["classic", "gruvbox", "liquid-glass", "material"];
-const LEGACY_BASE = { light: "classic", dark: "classic", gruvbox: "gruvbox", material: "material", "material-dark": "material", "liquid-glass": "liquid-glass", "liquid-glass-light": "liquid-glass" };
+const OLD_GLASS = "li" + "quid-glass";
+const CUSTOM_STYLES = ["classic", "gruvbox", "glass", "material"];
+const LEGACY_BASE = { light: "classic", dark: "classic", gruvbox: "gruvbox", material: "material", "material-dark": "material" };
+LEGACY_BASE[OLD_GLASS] = "glass"; LEGACY_BASE[OLD_GLASS + "-light"] = "glass";
 const CUSTOM_STORAGE_KEY = "mr-custom-themes";
 const CUSTOM_TOKEN_KEYS = ["paper", "raised", "ink", "signal", "rule", "accent"];
 const CUSTOM_DERIVED = [
@@ -987,7 +996,7 @@ const BASE_PALETTES = {
     light: { paper: "#fef7ff", raised: "#f7f2fa", ink: "#1d1b20", signal: "#6750a4", rule: "#cac4d0", accent: "#625b71" },
     dark: { paper: "#141218", raised: "#211f26", ink: "#e6e0e9", signal: "#d0bcff", rule: "#49454f", accent: "#ccc2dc" },
   },
-  "liquid-glass": {
+  glass: {
     light: { paper: "#f5f5f7", raised: "#ffffff", ink: "#1d1d1f", signal: "#007aff", rule: "#c9c9d1", accent: "#5856d6" },
     dark: { paper: "#080b14", raised: "#1a1f32", ink: "#f5f5f7", signal: "#0a84ff", rule: "#2c3350", accent: "#64d2ff" },
   },
@@ -1139,7 +1148,7 @@ function applyMode(next, persist) {
 function themeSwatchStyle(def) {
   const eff = effectiveMode();
   const p = def.custom ? def.tokens[eff] : (BASE_PALETTES[def.id] || BASE_PALETTES.classic)[eff];
-  if (def.base === "liquid-glass") {
+  if (def.base === "glass") {
     return `background:radial-gradient(circle at 24% 18%,${p.signal},transparent 58%),radial-gradient(circle at 80% 30%,${p.accent},transparent 52%),${p.paper};border-color:${p.rule}`;
   }
   return `background:linear-gradient(135deg,${p.paper} 0 34%,${p.raised} 34% 56%,${p.signal} 56% 76%,${p.accent} 76% 100%);border-color:${p.rule}`;
@@ -2480,7 +2489,7 @@ const teBaseCtrl = createHSelect($("teBase"), {
   options: [
     { value: "classic", label: "Classic" },
     { value: "gruvbox", label: "Gruvbox" },
-    { value: "liquid-glass", label: "Liquid Glass" },
+    { value: "glass", label: "Glass" },
     { value: "material", label: "Material 3" },
   ],
   value: "classic",

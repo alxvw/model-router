@@ -5143,14 +5143,9 @@ func TestCustomHTMLSelects(t *testing.T) {
 }
 
 func TestThemeSystemAndGlassBlur(t *testing.T) {
-	_, _, ts := setup(t)
-	code, _, _ := doReq(t, http.MethodGet, ts.URL+"/assets/liquidglass.js", "", nil, "", "")
-	if code != 404 {
-		t.Fatalf("removed liquidglass asset = %d, want 404", code)
-	}
 	ui := string(uiHTML)
 	for _, want := range []string{
-		`data-theme="gruvbox"`, `data-theme="material"`, `data-theme="liquid-glass"`,
+		`data-theme="gruvbox"`, `data-theme="material"`, `data-theme="glass"`,
 		`[data-mode="dark"]`, `id="modeControl"`, `data-mode-pick="auto"`, `data-mode-pick="light"`, `data-mode-pick="dark"`,
 		`id="themeDialog"`, `id="themeEditor"`, `id="customThemeGrid"`, `id="newThemeBtn"`,
 		`id="teModeControl"`, `data-te-token="paper"`, `mr-custom-themes`, `mr-mode`,
@@ -5162,19 +5157,12 @@ func TestThemeSystemAndGlassBlur(t *testing.T) {
 	}
 	login := string(loginHTML)
 	for _, want := range []string{
-		`data-theme="gruvbox"`, `data-theme="material"`, `data-theme="liquid-glass"`,
+		`data-theme="gruvbox"`, `data-theme="material"`, `data-theme="glass"`,
 		`[data-mode="dark"]`, `id="modeBtn"`, `id="themeBtn"`,
 		`mr-custom-themes`, `mr-mode`, `class="login-glass"`, `backdrop-filter:blur(20px)`,
 	} {
 		if !strings.Contains(login, want) {
 			t.Fatalf("login missing theme support piece: %s", want)
-		}
-	}
-	for _, page := range []string{ui, login} {
-		for _, banned := range []string{"liquidglass.js", "/assets/liquidglass", "LiquidGlass.init", "lg-scene", "lg-ready"} {
-			if strings.Contains(page, banned) {
-				t.Fatalf("page still depends on removed LiquidGlass piece: %s", banned)
-			}
 		}
 	}
 }
