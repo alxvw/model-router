@@ -340,7 +340,8 @@ make armv7 arm64  # modelrouter-linux-armv7 / modelrouter-linux-arm64
 - **Docker / GHCR:** GitHub Actions (`.github/workflows/ghcr.yml`) publishes
   multi-arch `linux/amd64`, `linux/arm64` and `linux/arm/v7` images to
   `ghcr.io/alxvw/model-router` on pushes to `main` and `v*` tags (or manual
-  workflow dispatch); the package is private for now. Build locally with
+  workflow dispatch); the package is private for now (authenticate with a
+  GitHub token that has `read:packages` when pulling). Build locally with
   `docker build -t model-router:local .`; the image is `scratch` + the static
   binary + `/licenses`.
 - The UI prints the LAN URL on startup; use `HOST=127.0.0.1` for local-only.
