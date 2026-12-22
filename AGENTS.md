@@ -259,7 +259,7 @@ attribution; both files are embedded and served at `/license` and
   returned. Login/Basic checks are throttled (per IP/user) with dummy
   derivations for unknown/disabled usernames.
 - Transport/CSRF: default `HOST=127.0.0.1`; `HOST=0.0.0.0` is explicit. Cookies
-  are `HttpOnly`, `SameSite=Strict`, `Secure` when TLS/`COOKIE_SECURE=1`.
+  are `HttpOnly`, `SameSite=Strict`, `Secure` under built-in HTTPS.
   Mutations require same-origin `Origin`/`Sec-Fetch-Site` and JSON
   `Content-Type`; Host must match `ALLOWED_HOSTS`/bind address; JSON responses
   are `no-store`/`nosniff`; HTML has CSP `frame-ancestors 'none'`,
@@ -291,8 +291,8 @@ attribution; both files are embedded and served at `/license` and
 `HOST` (default `127.0.0.1`), `PORT` (default `8471`), `DATA_DIR`/`DATA_FILE`,
 `MODELROUTER_MASTER_KEY`, `ADMIN_PASSWORD` (unset = generated per run, written
 to `<data dir>/bootstrap-password.txt` 0600), `ALLOW_OPEN_V1`,
-`ALLOW_PRIVATE_UPSTREAMS`, `ALLOWED_HOSTS`, `COOKIE_SECURE`,
-`TLS_CERT`/`TLS_KEY`, `PROBE_INTERVAL` (5m), `PROBE_TIMEOUT` (10s),
+`ALLOW_PRIVATE_UPSTREAMS`, `ALLOWED_HOSTS`, `TLS_CERT`/`TLS_KEY`,
+`PROBE_INTERVAL` (5m), `PROBE_TIMEOUT` (10s),
 `UPSTREAM_TIMEOUT` (120s), `FLUSH_INTERVAL` (15m).
 
 ## Conventions

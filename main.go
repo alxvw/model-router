@@ -56,7 +56,6 @@ type Config struct {
 	AllowOpenV1            bool   // explicit opt-in (ALLOW_OPEN_V1=1) when zero router keys exist
 	OpenAdmin              bool   // explicit test/embedder-only no-password mode
 	AllowPrivateUpstreams  bool   // ALLOW_PRIVATE_UPSTREAMS=1: allow loopback/private base URLs
-	CookieSecure           bool   // COOKIE_SECURE=1: set Secure cookies / HSTS (TLS reverse proxy)
 	TLSCert                string // TLS_CERT / TLS_KEY: optional built-in HTTPS listener
 	TLSKey                 string
 	AllowedHosts           []string // ALLOWED_HOSTS: comma-separated Host allowlist (required behind a proxy)
@@ -125,7 +124,6 @@ func loadConfig() Config {
 		AdminPasswordGenerated: generated,
 		AllowOpenV1:            envBool("ALLOW_OPEN_V1"),
 		AllowPrivateUpstreams:  envBool("ALLOW_PRIVATE_UPSTREAMS"),
-		CookieSecure:           envBool("COOKIE_SECURE"),
 		TLSCert:                strings.TrimSpace(os.Getenv("TLS_CERT")),
 		TLSKey:                 strings.TrimSpace(os.Getenv("TLS_KEY")),
 		AllowedHosts:           envHosts("ALLOWED_HOSTS"),
@@ -2048,7 +2046,7 @@ func renderLoginPage(errMsg, username string) []byte {
 func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, val string, maxAge int) {
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookie, Value: val, Path: "/", HttpOnly: true,
-		Secure: r.TLS != nil || s.cfg.CookieSecure, SameSite: http.SameSiteStrictMode, MaxAge: maxAge,
+		Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: maxAge,
 	})
 }
 
@@ -2190,7 +2188,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	if r.TLS != nil || s.cfg.CookieSecure {
+	if r.TLS != nil {
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 	}
 	if !s.hostAllowed(r) {
@@ -2356,7 +2354,7 @@ func main() {
 
 	https := cfg.TLSCert != "" && cfg.TLSKey != ""
 	scheme := "http"
-	if https || cfg.CookieSecure {
+	if https {
 		scheme = "https"
 	}
 	httpSrv := &http.Server{
@@ -2373,7 +2371,7 @@ func main() {
 			log.Printf("WARNING: ALLOW_OPEN_V1=1 and no router keys exist — /v1 is OPEN to anyone who can reach this host.")
 		}
 		if !https && !strings.HasPrefix(cfg.Host, "127.") && cfg.Host != "localhost" && cfg.Host != "::1" {
-			log.Printf("WARNING: binding a non-loopback address over plain HTTP; terminate TLS at a reverse proxy and set COOKIE_SECURE=1 ALLOWED_HOSTS=<your-domain>.")
+			log.Printf("WARNING: binding a non-loopback address over plain HTTP; terminate TLS at a reverse proxy and set ALLOWED_HOSTS=<your-domain>.")
 		}
 		var serveErr error
 		if https {

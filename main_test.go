@@ -322,27 +322,26 @@ func addKey(t *testing.T, srv *Server, store *Store, label, secret, base string)
 // ---------- slice 0: config, crypto, shell ----------
 
 func TestConfigDefaults(t *testing.T) {
-	for _, k := range []string{"HOST", "PORT", "DATA_DIR", "DATA_FILE", "ADMIN_PASSWORD", "PROBE_INTERVAL", "PROBE_TIMEOUT", "UPSTREAM_TIMEOUT", "FLUSH_INTERVAL", "ALLOW_OPEN_V1", "ALLOW_PRIVATE_UPSTREAMS", "ALLOWED_HOSTS", "COOKIE_SECURE", "TLS_CERT", "TLS_KEY"} {
+	for _, k := range []string{"HOST", "PORT", "DATA_DIR", "DATA_FILE", "ADMIN_PASSWORD", "PROBE_INTERVAL", "PROBE_TIMEOUT", "UPSTREAM_TIMEOUT", "FLUSH_INTERVAL", "ALLOW_OPEN_V1", "ALLOW_PRIVATE_UPSTREAMS", "ALLOWED_HOSTS", "TLS_CERT", "TLS_KEY"} {
 		t.Setenv(k, "")
 	}
 	cfg := loadConfig()
 	if cfg.Host != "127.0.0.1" || cfg.Port != "8471" {
 		t.Fatalf("host/port = %q/%q, want 127.0.0.1/8471", cfg.Host, cfg.Port)
 	}
-	if cfg.AllowOpenV1 || cfg.OpenAdmin || cfg.AllowPrivateUpstreams || cfg.CookieSecure || cfg.TLSCert != "" || cfg.TLSKey != "" || len(cfg.AllowedHosts) != 0 {
+	if cfg.AllowOpenV1 || cfg.OpenAdmin || cfg.AllowPrivateUpstreams || cfg.TLSCert != "" || cfg.TLSKey != "" || len(cfg.AllowedHosts) != 0 {
 		t.Fatalf("secure defaults = %+v", cfg)
 	}
 	t.Setenv("ALLOW_OPEN_V1", "1")
 	t.Setenv("ALLOW_PRIVATE_UPSTREAMS", "true")
-	t.Setenv("COOKIE_SECURE", "yes")
 	t.Setenv("ALLOWED_HOSTS", "Router.Example.com, localhost ")
 	t.Setenv("TLS_CERT", "/tmp/cert.pem")
 	t.Setenv("TLS_KEY", "/tmp/key.pem")
 	cfg = loadConfig()
-	if !cfg.AllowOpenV1 || !cfg.AllowPrivateUpstreams || !cfg.CookieSecure || cfg.TLSCert != "/tmp/cert.pem" || cfg.TLSKey != "/tmp/key.pem" || len(cfg.AllowedHosts) != 2 || cfg.AllowedHosts[0] != "router.example.com" || cfg.AllowedHosts[1] != "localhost" {
+	if !cfg.AllowOpenV1 || !cfg.AllowPrivateUpstreams || cfg.TLSCert != "/tmp/cert.pem" || cfg.TLSKey != "/tmp/key.pem" || len(cfg.AllowedHosts) != 2 || cfg.AllowedHosts[0] != "router.example.com" || cfg.AllowedHosts[1] != "localhost" {
 		t.Fatalf("env overrides = %+v", cfg)
 	}
-	for _, k := range []string{"ALLOW_OPEN_V1", "ALLOW_PRIVATE_UPSTREAMS", "COOKIE_SECURE", "ALLOWED_HOSTS", "TLS_CERT", "TLS_KEY"} {
+	for _, k := range []string{"ALLOW_OPEN_V1", "ALLOW_PRIVATE_UPSTREAMS", "ALLOWED_HOSTS", "TLS_CERT", "TLS_KEY"} {
 		t.Setenv(k, "")
 	}
 	if cfg.DataFile != "data/data.json" {

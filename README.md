@@ -46,7 +46,6 @@ services:
     environment:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env or the environment}
       MODELROUTER_MASTER_KEY: ${MODELROUTER_MASTER_KEY:-}
-      COOKIE_SECURE: ${COOKIE_SECURE:-0}
       ALLOWED_HOSTS: ${ALLOWED_HOSTS:-127.0.0.1,localhost}
     read_only: true
     cap_drop:
@@ -256,7 +255,7 @@ Everything is embedded in the binary — `ui.html`, `login.html`, `favicon.svg`,
   accounts; legacy salted iterated SHA-256 (100k) accounts still verify. Never
   stored or returned in plaintext.
 - UI always requires login; cookies are `HttpOnly`, `SameSite=Strict`, and
-  `Secure` when using TLS or `COOKIE_SECURE=1`. HTML routes trust only the
+  `Secure` under built-in HTTPS. HTML routes trust only the
   session cookie; API/MCP clients may use HTTP Basic. Mutating requests require
   same-origin `Origin`/`Sec-Fetch-Site` and JSON `Content-Type`, and a Host
   allowlist when bound to a non-wildcard address (`ALLOWED_HOSTS` behind a
@@ -264,7 +263,7 @@ Everything is embedded in the binary — `ui.html`, `login.html`, `favicon.svg`,
   users.
 - Security headers: CSP with `frame-ancestors 'none'`, `X-Frame-Options: DENY`,
   `nosniff`, `no-referrer`, `Permissions-Policy`, `Cache-Control: no-store` on
-  JSON, plus HSTS when TLS/`COOKIE_SECURE` is active.
+  JSON, plus HSTS when built-in HTTPS is active.
 - `/v1` fails closed while no router keys exist; `ALLOW_OPEN_V1=1` is an
   explicit local-only opt-in. Request limits are reserved at auth time.
 - Upstream requests reject credentials/query/fragment in base URLs, block
@@ -276,8 +275,8 @@ Everything is embedded in the binary — `ui.html`, `login.html`, `favicon.svg`,
   the destination master key on import.
 - Usage events store metadata only — never prompts or responses.
 - The server binds `127.0.0.1` by default. For public access put it behind a
-  TLS reverse proxy with `COOKIE_SECURE=1` and
-  `ALLOWED_HOSTS=router.example.com` (or set `TLS_CERT`/`TLS_KEY` for built-in
+  TLS reverse proxy with `ALLOWED_HOSTS=router.example.com` (or set
+  `TLS_CERT`/`TLS_KEY` for built-in
   HTTPS), firewall port `8471`, and delete `bootstrap-password.txt` after
   copying the generated admin password.
 
@@ -388,7 +387,6 @@ TokenRouter.io `https://api.tokenrouter.io/v1`, Zhipu international
 | `ALLOW_OPEN_V1` | off | Explicit opt-in to unauthenticated `/v1` while zero router keys exist (local only; unsafe on public networks) |
 | `ALLOW_PRIVATE_UPSTREAMS` | off | Allow loopback/private/link-local upstream base URLs (blocks SSRF by default) |
 | `ALLOWED_HOSTS` | empty | Comma-separated Host allowlist; required behind a reverse proxy when bound to loopback |
-| `COOKIE_SECURE` | off | Set `1` behind a TLS reverse proxy (Secure cookie + HSTS) |
 | `TLS_CERT` / `TLS_KEY` | empty | Both set enables built-in HTTPS instead of plain HTTP |
 | `PROBE_INTERVAL` | `5m` | Periodic probe interval |
 | `PROBE_TIMEOUT` | `10s` | Per-key probe timeout |
@@ -408,7 +406,7 @@ make              # native; cross-compile: amd64 / armv7 / arm64
   `ADMIN_PASSWORD` and optionally `MODELROUTER_MASTER_KEY` in a root-owned
   `0600` `/etc/default/model-router` file.
 - **Public/TLS:** terminate TLS at a reverse proxy that preserves the original
-  `Host` header, set `ALLOWED_HOSTS=your.domain COOKIE_SECURE=1`, and keep port
+  `Host` header, set `ALLOWED_HOSTS=your.domain`, and keep port
   `8471` bound to `127.0.0.1`. Alternatively enable built-in HTTPS with
   `TLS_CERT=/path/fullchain.pem TLS_KEY=/path/privkey.pem`. Do not expose plain
   HTTP directly to the internet.
