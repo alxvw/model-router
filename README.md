@@ -262,8 +262,8 @@ Everything is embedded in the binary — `ui.html`, `login.html`, `favicon.svg`,
   proxy). Login/Basic checks are throttled and use dummy hashes for unknown
   users.
 - Security headers: CSP with `frame-ancestors 'none'`, `X-Frame-Options: DENY`,
-  `nosniff`, `no-referrer`, `Permissions-Policy`, `Cache-Control: no-store` on
-  JSON, plus HSTS when built-in HTTPS is active.
+  `nosniff`, `Referrer-Policy`, `Permissions-Policy`, `Cache-Control: no-store`
+  on JSON, plus HSTS when built-in HTTPS is active.
 - `/v1` fails closed while no router keys exist; `ALLOW_OPEN_V1=1` is an
   explicit local-only opt-in. Request limits are reserved at auth time.
 - Upstream requests reject credentials/query/fragment in base URLs, block

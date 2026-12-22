@@ -468,7 +468,7 @@ func TestLoginPageAndSessions(t *testing.T) {
 	for k, v := range map[string]string{
 		"Cache-Control":           "no-store",
 		"X-Content-Type-Options":  "nosniff",
-		"Referrer-Policy":         "no-referrer",
+		"Referrer-Policy":         "strict-origin-when-cross-origin",
 		"Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
 	} {
 		if got := resp.Header.Get(k); got != v {
@@ -5394,6 +5394,9 @@ func TestSecurityOriginCSRFHeadersAndHost(t *testing.T) {
 	}
 	if code, _, _ := doReq(t, http.MethodPost, ts.URL+"/api/stats/reset", `{}`, map[string]string{"Origin": ts.URL}, "admin", "pw-security"); code != 200 {
 		t.Fatalf("same-origin API post = %d, want 200", code)
+	}
+	if code, _, _ := doReq(t, http.MethodPost, ts.URL+"/api/stats/reset", `{}`, map[string]string{"Origin": "null", "Sec-Fetch-Site": "same-origin"}, "admin", "pw-security"); code != 200 {
+		t.Fatalf("same-origin POST with null Origin = %d, want 200", code)
 	}
 	// Cross-site form login CSRF is rejected.
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/login", strings.NewReader("username=admin&password=pw-security"))
