@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -117,6 +118,95 @@ func decryptSecret(masterKey []byte, stored string) (string, error) {
 
 // Account passwords: salted iterated SHA-256, compared in constant time.
 const passwordIterations = 100000
+
+// Configuration backups are JSON files encrypted with a key derived from the
+// user's backup password via salted iterated SHA-256 and AES-256-GCM.
+const (
+	configBackupFileFormat = "model-router-config-encrypted"
+	configBackupAAD        = "model-router-config:v1"
+	configBackupIterLimit  = 2 * passwordIterations
+)
+
+type configBackupFile struct {
+	Format     string `json:"format"`
+	Version    int    `json:"version"`
+	KDF        string `json:"kdf"`
+	Iterations int    `json:"iterations"`
+	Salt       string `json:"salt"`
+	Nonce      string `json:"nonce"`
+	Data       string `json:"data"`
+}
+
+func deriveBackupKey(password string, salt []byte, iterations int) ([]byte, error) {
+	if iterations <= 0 || iterations > configBackupIterLimit {
+		return nil, errors.New("invalid backup key derivation parameters")
+	}
+	return hex.DecodeString(hashPassword(password, salt, iterations))
+}
+
+func encryptConfigBackup(password string, payload []byte) (string, error) {
+	salt, nonce := make([]byte, 16), make([]byte, 12)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	key, err := deriveBackupKey(password, salt, passwordIterations)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := newGCM(key)
+	if err != nil {
+		return "", err
+	}
+	env := configBackupFile{
+		Format: configBackupFileFormat, Version: 1, KDF: "sha256-iter", Iterations: passwordIterations,
+		Salt: base64.RawURLEncoding.EncodeToString(salt), Nonce: base64.RawURLEncoding.EncodeToString(nonce),
+		Data: base64.RawURLEncoding.EncodeToString(gcm.Seal(nil, nonce, payload, []byte(configBackupAAD))),
+	}
+	b, err := json.MarshalIndent(env, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	return string(b) + "\n", nil
+}
+
+func decryptConfigBackup(password, blob string) ([]byte, error) {
+	bad := errors.New("wrong password or corrupted backup")
+	var env configBackupFile
+	if err := json.Unmarshal([]byte(blob), &env); err != nil {
+		return nil, errors.New("not a Model Router configuration backup")
+	}
+	if env.Format != configBackupFileFormat || env.Version != 1 || env.KDF != "sha256-iter" {
+		return nil, errors.New("unsupported backup format or version")
+	}
+	salt, err := base64.RawURLEncoding.DecodeString(env.Salt)
+	if err != nil || len(salt) != 16 {
+		return nil, bad
+	}
+	nonce, err := base64.RawURLEncoding.DecodeString(env.Nonce)
+	if err != nil || len(nonce) != 12 {
+		return nil, bad
+	}
+	ct, err := base64.RawURLEncoding.DecodeString(env.Data)
+	if err != nil {
+		return nil, bad
+	}
+	key, err := deriveBackupKey(password, salt, env.Iterations)
+	if err != nil {
+		return nil, bad
+	}
+	gcm, err := newGCM(key)
+	if err != nil {
+		return nil, bad
+	}
+	plain, err := gcm.Open(nil, nonce, ct, []byte(configBackupAAD))
+	if err != nil {
+		return nil, bad
+	}
+	return plain, nil
+}
 
 func hashPassword(password string, salt []byte, iterations int) string {
 	sum := sha256.Sum256(append(append([]byte{}, salt...), []byte(password)...))

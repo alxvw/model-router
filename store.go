@@ -389,6 +389,270 @@ type storeFile struct {
 	HiddenModels    map[string]bool   `json:"hidden_models,omitempty"` // canonical model -> hidden from API/playground/routing
 }
 
+const (
+	configBackupFormat  = "model-router-config"
+	configBackupVersion = 1
+)
+
+// backupUpstream carries the decrypted provider secret inside the encrypted
+// backup payload; ImportConfig re-encrypts it with the target instance's key.
+type backupUpstream struct {
+	*UpstreamKey
+	Secret string `json:"secret"`
+}
+
+type configBackupData struct {
+	Format          string            `json:"format"`
+	Version         int               `json:"version"`
+	ExportedAt      int64             `json:"exported_at"`
+	CustomProviders []*CustomProvider `json:"custom_providers,omitempty"`
+	UpstreamKeys    []backupUpstream  `json:"upstream_keys,omitempty"`
+	RouterKeys      []*RouterKey      `json:"router_keys,omitempty"`
+	Accounts        []*Account        `json:"accounts,omitempty"`
+	HiddenModels    map[string]bool   `json:"hidden_models,omitempty"`
+}
+
+// ExportConfig returns the portable configuration payload (without usage
+// events or sessions, with provider secrets decrypted for re-encryption under
+// the backup password). Callers must encrypt it before returning it to a client.
+func (s *Store) ExportConfig() ([]byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := configBackupData{Format: configBackupFormat, Version: configBackupVersion, ExportedAt: time.Now().Unix()}
+	for _, cp := range s.data.CustomProviders {
+		if cp != nil {
+			c := *cp
+			out.CustomProviders = append(out.CustomProviders, &c)
+		}
+	}
+	for _, k := range s.data.Upstream {
+		if k == nil {
+			continue
+		}
+		cp := *k
+		cp.SecretLegacy, cp.SecretEnc = "", ""
+		if len(k.Models) > 0 {
+			cp.Models = append([]string(nil), k.Models...)
+		}
+		if len(k.ModelChecks) > 0 {
+			cp.ModelChecks = make(map[string]ModelCheck, len(k.ModelChecks))
+			for raw, mc := range k.ModelChecks {
+				cp.ModelChecks[raw] = mc
+			}
+		}
+		if len(k.ModelTPS) > 0 {
+			cp.ModelTPS = make(map[string]float64, len(k.ModelTPS))
+			for raw, v := range k.ModelTPS {
+				cp.ModelTPS[raw] = v
+			}
+		}
+		if len(k.ModelBench) > 0 {
+			cp.ModelBench = make(map[string]BenchResult, len(k.ModelBench))
+			for raw, br := range k.ModelBench {
+				cp.ModelBench[raw] = br
+			}
+		}
+		secret := ""
+		if k.SecretEnc != "" {
+			plain, err := decryptSecret(s.masterKey, k.SecretEnc)
+			if err != nil {
+				return nil, fmt.Errorf("decrypt provider key %s: %w", k.ID, err)
+			}
+			secret = plain
+		}
+		out.UpstreamKeys = append(out.UpstreamKeys, backupUpstream{UpstreamKey: &cp, Secret: secret})
+	}
+	for _, rk := range s.data.Routers {
+		if rk != nil {
+			cp := *rk
+			out.RouterKeys = append(out.RouterKeys, &cp)
+		}
+	}
+	for _, a := range s.data.Accounts {
+		if a != nil {
+			cp := *a
+			out.Accounts = append(out.Accounts, &cp)
+		}
+	}
+	if len(s.data.HiddenModels) > 0 {
+		out.HiddenModels = make(map[string]bool, len(s.data.HiddenModels))
+		for k, v := range s.data.HiddenModels {
+			out.HiddenModels[k] = v
+		}
+	}
+	return json.Marshal(out)
+}
+
+// ImportConfig validates a configuration payload and replaces providers, keys,
+// router keys, accounts and hidden models. Usage events and valid sessions are
+// kept; stale sessions for removed/disabled accounts are dropped.
+func (s *Store) ImportConfig(data []byte) error {
+	var cb configBackupData
+	if err := json.Unmarshal(data, &cb); err != nil {
+		return errors.New("invalid configuration backup")
+	}
+	if cb.Format != configBackupFormat || cb.Version != configBackupVersion {
+		return errors.New("unsupported configuration backup format or version")
+	}
+	cps := make([]*CustomProvider, 0, len(cb.CustomProviders))
+	customIDs := map[string]bool{}
+	for _, in := range cb.CustomProviders {
+		if in == nil {
+			continue
+		}
+		id := strings.TrimSpace(in.ID)
+		if id == "" || isBuiltinProvider(id) || strings.ContainsAny(id, " \t/\\") {
+			return fmt.Errorf("invalid custom provider id %q", in.ID)
+		}
+		if customIDs[id] {
+			return fmt.Errorf("duplicate custom provider id %q", id)
+		}
+		base := strings.TrimSuffix(strings.TrimSpace(in.BaseURL), "/")
+		if !validBaseURL(base) {
+			return fmt.Errorf("custom provider %q has an invalid base URL", id)
+		}
+		label := strings.TrimSpace(in.Label)
+		if label == "" {
+			label = id
+		}
+		cp := &CustomProvider{ID: id, Label: label, BaseURL: base, SystemOne: in.SystemOne}
+		cps = append(cps, cp)
+		customIDs[id] = true
+	}
+	knownProvider := func(id string) bool { return isBuiltinProvider(id) || customIDs[id] }
+	upstreams := make([]*UpstreamKey, 0, len(cb.UpstreamKeys))
+	upstreamSeen := map[string]bool{}
+	for i := range cb.UpstreamKeys {
+		bu := &cb.UpstreamKeys[i]
+		if bu.UpstreamKey == nil {
+			return errors.New("invalid configuration backup: provider key entry")
+		}
+		cp := *bu.UpstreamKey
+		cp.ID = strings.TrimSpace(cp.ID)
+		if cp.ID == "" || upstreamSeen[cp.ID] {
+			return fmt.Errorf("invalid or duplicate provider key id %q", cp.ID)
+		}
+		if !knownProvider(cp.Provider) {
+			return fmt.Errorf("provider key references unknown provider %q", cp.Provider)
+		}
+		if cp.BaseURL != "" && !validBaseURL(cp.BaseURL) {
+			return fmt.Errorf("provider key %q has an invalid base URL", cp.ID)
+		}
+		if cp.Label == "" {
+			cp.Label = cp.Provider
+		}
+		if cp.TokenLimit < 0 || cp.RequestLimit < 0 {
+			return fmt.Errorf("provider key %q has a negative limit", cp.ID)
+		}
+		if cp.Status == "" {
+			cp.Status = "unknown"
+		}
+		enc, err := encryptSecret(s.masterKey, bu.Secret)
+		if err != nil {
+			return err
+		}
+		cp.SecretEnc, cp.SecretLegacy, cp.Last4 = enc, "", last4(bu.Secret)
+		upstreams = append(upstreams, &cp)
+		upstreamSeen[cp.ID] = true
+	}
+	routers := make([]*RouterKey, 0, len(cb.RouterKeys))
+	routerSeen := map[string]bool{}
+	for _, in := range cb.RouterKeys {
+		if in == nil {
+			continue
+		}
+		cp := *in
+		cp.ID = strings.TrimSpace(cp.ID)
+		cp.KeyHash = strings.TrimSpace(cp.KeyHash)
+		if cp.ID == "" || cp.KeyHash == "" || routerSeen[cp.ID] {
+			return fmt.Errorf("invalid or duplicate router key id %q", cp.ID)
+		}
+		if cp.Label == "" {
+			cp.Label = "router key"
+		}
+		if cp.TokenLimit < 0 || cp.RequestLimit < 0 {
+			return fmt.Errorf("router key %q has a negative limit", cp.ID)
+		}
+		routers = append(routers, &cp)
+		routerSeen[cp.ID] = true
+	}
+	accounts := make([]*Account, 0, len(cb.Accounts))
+	accountIDs, usernames := map[string]bool{}, map[string]bool{}
+	for _, in := range cb.Accounts {
+		if in == nil {
+			continue
+		}
+		cp := *in
+		cp.ID = strings.TrimSpace(cp.ID)
+		cp.Username = strings.TrimSpace(cp.Username)
+		if cp.ID == "" || cp.Username == "" || strings.ContainsAny(cp.Username, " \t") {
+			return fmt.Errorf("invalid account %q", cp.Username)
+		}
+		if accountIDs[cp.ID] || usernames[strings.ToLower(cp.Username)] {
+			return fmt.Errorf("duplicate account %q", cp.Username)
+		}
+		if cp.Role == "viewer" {
+			cp.Role = "operator"
+		}
+		if !validRole(cp.Role) {
+			return fmt.Errorf("account %q has an invalid role", cp.Username)
+		}
+		salt, err := hex.DecodeString(cp.Salt)
+		if err != nil || len(salt) == 0 || cp.Iterations <= 0 || cp.Iterations > 10_000_000 {
+			return fmt.Errorf("account %q has invalid password metadata", cp.Username)
+		}
+		passHash, err := hex.DecodeString(cp.PassHash)
+		if err != nil || len(passHash) != 32 {
+			return fmt.Errorf("account %q has an invalid password hash", cp.Username)
+		}
+		accounts = append(accounts, &cp)
+		accountIDs[cp.ID] = true
+		usernames[strings.ToLower(cp.Username)] = true
+	}
+	hidden := map[string]bool{}
+	for canon, hide := range cb.HiddenModels {
+		if !hide {
+			continue
+		}
+		if nc := CanonicalModel(canon); nc != "" {
+			hidden[nc] = true
+		}
+	}
+	if len(hidden) == 0 {
+		hidden = nil
+	}
+	accountsByID := make(map[string]*Account, len(accounts))
+	for _, a := range accounts {
+		accountsByID[a.ID] = a
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data.CustomProviders = cps
+	s.data.Upstream = upstreams
+	s.data.Routers = routers
+	s.data.Accounts = accounts
+	s.data.HiddenModels = hidden
+	kept := s.data.Sessions[:0]
+	for _, sess := range s.data.Sessions {
+		if sess == nil {
+			continue
+		}
+		if sess.Bootstrap {
+			kept = append(kept, sess)
+			continue
+		}
+		if acct, ok := accountsByID[sess.ID]; ok && acct.Enabled {
+			kept = append(kept, sess)
+		}
+	}
+	if len(kept) != len(s.data.Sessions) {
+		s.data.Sessions = kept
+	}
+	s.dirty = true
+	s.indexStale = true
+	return nil
+}
+
 // maxEventBytes caps the persisted request history (events only — no prompts
 // or responses are ever stored) at 10 MB; oldest events are dropped first.
 var maxEventBytes = 10 << 20

@@ -1,7 +1,6 @@
 services:
   model-router:
-    build: .
-    image: model-router:latest
+    image: ghcr.io/alxvw/model-router:latest
     container_name: model-router
     ports:
       - "8471:8471"

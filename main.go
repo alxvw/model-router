@@ -1296,7 +1296,8 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, p *principal)
 	now := time.Now().Unix()
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/") // api, ...
 	isAccounts := strings.HasPrefix(r.URL.Path, "/api/accounts")
-	if isAccounts && !canManageAccounts(p) {
+	isConfig := strings.HasPrefix(r.URL.Path, "/api/config/")
+	if (isAccounts || isConfig) && !canManageAccounts(p) {
 		writeErr(w, 403, "admin account required", "forbidden")
 		return
 	}
@@ -1619,6 +1620,60 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, p *principal)
 		st.DisplayHost = displayHost(s.cfg)
 		st.Port = s.cfg.Port
 		writeJSON(w, 200, st)
+	case r.Method == http.MethodPost && r.URL.Path == "/api/config/export":
+		var in struct {
+			Password string `json:"password"`
+		}
+		if err := decodeBody(r, &in); err != nil {
+			writeErr(w, 400, "bad JSON", "invalid_request")
+			return
+		}
+		if len(in.Password) < 8 {
+			writeErr(w, 400, "password must be at least 8 characters", "invalid_request")
+			return
+		}
+		payload, err := s.store.ExportConfig()
+		if err != nil {
+			writeErr(w, 500, err.Error(), "server_error")
+			return
+		}
+		blob, err := encryptConfigBackup(in.Password, payload)
+		if err != nil {
+			writeErr(w, 500, "could not encrypt configuration backup", "server_error")
+			return
+		}
+		filename := "model-router-config-" + time.Now().Format("20060102-150405") + ".json"
+		writeJSON(w, 200, map[string]any{"filename": filename, "data": blob})
+	case r.Method == http.MethodPost && r.URL.Path == "/api/config/import":
+		var in struct {
+			Password string `json:"password"`
+			Data     string `json:"data"`
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
+		err := json.NewDecoder(r.Body).Decode(&in)
+		_ = r.Body.Close()
+		if err != nil {
+			writeErr(w, 400, "bad JSON or backup too large", "invalid_request")
+			return
+		}
+		if in.Password == "" || strings.TrimSpace(in.Data) == "" {
+			writeErr(w, 400, "password and backup file data are required", "invalid_request")
+			return
+		}
+		plain, err := decryptConfigBackup(in.Password, in.Data)
+		if err != nil {
+			writeErr(w, 400, err.Error(), "invalid_request")
+			return
+		}
+		if err := s.store.ImportConfig(plain); err != nil {
+			writeErr(w, 400, err.Error(), "invalid_request")
+			return
+		}
+		if err := s.store.Flush(); err != nil {
+			writeErr(w, 500, "could not save imported configuration", "server_error")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"imported": true})
 	case r.Method == http.MethodPost && r.URL.Path == "/api/stats/reset":
 		s.store.ResetStats()
 		_ = s.store.Flush()

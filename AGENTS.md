@@ -250,6 +250,11 @@ attribution; both files are embedded and served at `/license` and
 - Usage `Event`s never store prompts/responses. Error shapes must match the
   client API (OpenAI / Anthropic / SystemOne) — see `writeErr`,
   `writeAnthropicErr`, `writeSystemOneErr`, `authenticateFmt`.
+- Configuration backups (`/api/config/export|import`, admin only, Settings
+  page) are password-encrypted JSON (AES-256-GCM with a salted iterated
+  SHA-256 key). Payload includes provider secrets (re-encrypted under the
+  target instance's master key on import), router key hashes, account password
+  hashes and hidden models; excludes request events and sessions.
 - Writes are coalesced (10s flusher + sync flush on key/account CRUD); the
   store `dirty` flag cleared under lock in `Flush()` — preserve that pattern.
 

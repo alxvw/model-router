@@ -5110,6 +5110,161 @@ func TestThinkingModesApplyAndFallback(t *testing.T) {
 	}
 }
 
+func TestConfigBackupExportImport(t *testing.T) {
+	_, srcStore, ts := newApp(t, "bootstrap-secret-1")
+
+	prov := srcStore.AddCustomProvider("Backup Custom", "https://backup.example.test/v1", true)
+	key, err := srcStore.AddUpstream("src key", prov.ID, "sk-backup-secret", "", 100, 2)
+	if err != nil {
+		t.Fatalf("seed upstream: %v", err)
+	}
+	if key.Last4 != "cret" {
+		t.Fatalf("seed key last4 = %q", key.Last4)
+	}
+	_, fullRouter, err := srcStore.AddRouter("src router", 50, 5, 0)
+	if err != nil {
+		t.Fatalf("seed router: %v", err)
+	}
+	if _, err := srcStore.AddAccount("backupuser", "backup-pass-1", "operator"); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	srcStore.SetModelHidden("backup-model", true)
+	srcStore.RecordEvent(&Event{TS: time.Now().Unix(), Model: "source-model", Status: "ok"}, "", 5)
+
+	operator := func(method, path string) (int, string) {
+		code, _, body := doReq(t, method, ts.URL+path, `{"password":"backup-pass-123"}`, nil, "backupuser", "backup-pass-1")
+		return code, body
+	}
+	if code, body := operator(http.MethodPost, "/api/config/export"); code != 403 || !strings.Contains(body, "admin account required") {
+		t.Fatalf("operator export = %d %q", code, body)
+	}
+	if code, _, body := doReq(t, http.MethodPost, ts.URL+"/api/config/export", `{"password":"short"}`, nil, "admin", "bootstrap-secret-1"); code != 400 || !strings.Contains(body, "at least 8") {
+		t.Fatalf("short backup password = %d %q", code, body)
+	}
+	code, _, body := doReq(t, http.MethodPost, ts.URL+"/api/config/export", `{"password":"backup-pass-123"}`, nil, "admin", "bootstrap-secret-1")
+	if code != 200 {
+		t.Fatalf("export = %d %q", code, body)
+	}
+	var exp struct {
+		Filename string `json:"filename"`
+		Data     string `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(body), &exp); err != nil {
+		t.Fatalf("export JSON: %v", err)
+	}
+	if !strings.HasPrefix(exp.Filename, "model-router-config-") || !strings.HasSuffix(exp.Filename, ".json") || exp.Data == "" {
+		t.Fatalf("export metadata = %+v", exp)
+	}
+	for _, leak := range []string{"sk-backup-secret", "backup-pass-1", "bootstrap-secret-1", "source-model", "events", "sessions"} {
+		if strings.Contains(exp.Data, leak) {
+			t.Fatalf("encrypted export leaks %q", leak)
+		}
+	}
+	var env configBackupFile
+	if err := json.Unmarshal([]byte(exp.Data), &env); err != nil || env.Format != configBackupFileFormat || env.Version != 1 || env.KDF != "sha256-iter" || env.Iterations != passwordIterations {
+		t.Fatalf("backup envelope = %+v, %v", env, err)
+	}
+	if _, err := decryptConfigBackup("wrong-password-1", exp.Data); err == nil {
+		t.Fatal("backup decrypted with wrong password")
+	}
+	plain, err := decryptConfigBackup("backup-pass-123", exp.Data)
+	if err != nil {
+		t.Fatalf("decrypt export: %v", err)
+	}
+	var decrypted map[string]json.RawMessage
+	if err := json.Unmarshal(plain, &decrypted); err != nil {
+		t.Fatalf("decrypted payload JSON: %v", err)
+	}
+	for _, excluded := range []string{"events", "sessions"} {
+		if _, ok := decrypted[excluded]; ok {
+			t.Fatalf("backup payload includes %s", excluded)
+		}
+	}
+	// Target instance has a different master key and existing runtime state.
+	dstPath := filepath.Join(t.TempDir(), "data.json")
+	dstMaster := make([]byte, 32)
+	for i := range dstMaster {
+		dstMaster[i] = byte(250 - i)
+	}
+	dstStore, err := LoadStore(dstPath, dstMaster)
+	if err != nil {
+		t.Fatalf("target LoadStore: %v", err)
+	}
+	dstSrv := NewServer(Config{Host: "127.0.0.1", Port: "8471", AdminPassword: "bootstrap-secret-2", ProbeTimeout: 5 * time.Second, UpstreamTimeout: 5 * time.Second}, dstStore)
+	tsDst := httptest.NewServer(http.HandlerFunc(dstSrv.route))
+	defer tsDst.Close()
+	oldKey, err := dstStore.AddUpstream("old key", "openrouter", "old-secret", "", 0, 0)
+	if err != nil {
+		t.Fatalf("seed target key: %v", err)
+	}
+	dstStore.RecordEvent(&Event{TS: time.Now().Unix(), Model: "old-model", Status: "ok"}, "", 9)
+
+	importBody := func(pw, data string) string {
+		b, _ := json.Marshal(map[string]string{"password": pw, "data": data})
+		return string(b)
+	}
+	code, _, body = doReq(t, http.MethodPost, tsDst.URL+"/api/config/import", importBody("wrong-password-1", exp.Data), nil, "admin", "bootstrap-secret-2")
+	if code != 400 || !strings.Contains(body, "wrong password") {
+		t.Fatalf("wrong password import = %d %q", code, body)
+	}
+	if up := dstStore.UpstreamList(); len(up) != 1 || up[0].ID != oldKey.ID {
+		t.Fatalf("failed import changed target keys: %+v", up)
+	}
+	code, _, body = doReq(t, http.MethodPost, tsDst.URL+"/api/config/import", importBody("backup-pass-123", "not a backup"), nil, "admin", "bootstrap-secret-2")
+	if code != 400 {
+		t.Fatalf("invalid file import = %d %q", code, body)
+	}
+	code, _, body = doReq(t, http.MethodPost, tsDst.URL+"/api/config/import", importBody("backup-pass-123", exp.Data), nil, "admin", "bootstrap-secret-2")
+	if code != 200 || !strings.Contains(body, `"imported":true`) {
+		t.Fatalf("import = %d %q", code, body)
+	}
+
+	ups := dstStore.UpstreamList()
+	if len(ups) != 1 || ups[0].Label != "src key" || ups[0].Provider != prov.ID || ups[0].TokenLimit != 100 || ups[0].RequestLimit != 2 {
+		t.Fatalf("imported keys = %+v", ups)
+	}
+	if ups[0].ID == oldKey.ID {
+		t.Fatal("old target key survived import")
+	}
+	snap, ok := dstStore.upstreamByID(ups[0].ID)
+	if !ok || snap.Secret != "sk-backup-secret" {
+		t.Fatalf("imported secret = %q, %v", snap.Secret, ok)
+	}
+	if rk, found := dstStore.routerByHash(hashKey(fullRouter)); !found || rk.Label != "src router" || rk.TokenLimit != 50 || rk.RequestLimit != 5 {
+		t.Fatalf("imported router key = %+v, %v", rk, found)
+	}
+	accts := dstStore.AccountsList()
+	if len(accts) != 1 || accts[0].Username != "backupuser" {
+		t.Fatalf("imported accounts = %+v", accts)
+	}
+	if !dstStore.IsModelHidden("backup-model") {
+		t.Fatal("imported hidden model missing")
+	}
+	if all := dstStore.AllProviders(); len(all) != len(builtinProviders)+1 {
+		t.Fatalf("imported providers = %d", len(all))
+	}
+	evs := dstStore.EventsList()
+	if len(evs) != 1 || evs[0].Model != "old-model" {
+		t.Fatalf("imported events = %+v (target events should be kept, source excluded)", evs)
+	}
+	if code, _, body := doReq(t, http.MethodGet, tsDst.URL+"/api/me", "", nil, "backupuser", "backup-pass-1"); code != 200 || !strings.Contains(body, `"username":"backupuser"`) {
+		t.Fatalf("imported account login = %d %q", code, body)
+	}
+	if code, _, body := doReq(t, http.MethodPost, tsDst.URL+"/api/config/export", `{"password":"backup-pass-999"}`, nil, "backupuser", "backup-pass-1"); code != 403 {
+		t.Fatalf("imported operator export = %d %q", code, body)
+	}
+	raw, err := os.ReadFile(dstPath)
+	if err != nil {
+		t.Fatalf("read target data: %v", err)
+	}
+	if strings.Contains(string(raw), "sk-backup-secret") || !strings.Contains(string(raw), "enc:v1:") {
+		t.Fatal("imported secret not encrypted in target data.json")
+	}
+	if fi, err := os.Stat(dstPath); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("target data.json mode = %v, %v", fi, err)
+	}
+}
+
 func TestLicenseAndThirdPartyNotices(t *testing.T) {
 	_, _, ts := setup(t)
 	code, hdr, body := doReq(t, http.MethodGet, ts.URL+"/license", "", nil, "", "")
@@ -5163,6 +5318,19 @@ func TestThemeSystemAndGlassBlur(t *testing.T) {
 	} {
 		if !strings.Contains(login, want) {
 			t.Fatalf("login missing theme support piece: %s", want)
+		}
+	}
+}
+
+func TestSettingsConfigBackupUI(t *testing.T) {
+	ui := string(uiHTML)
+	for _, want := range []string{
+		`data-view="settings"`, `id="navSettings"`, `id="view-settings"`, `id="hSettings"`,
+		`id="settingsConfigBlock"`, `id="exportConfigBtn"`, `id="importConfigBtn"`, `id="importConfigFile"`,
+		`"/api/config/export"`, `"/api/config/import"`, `inputType: "password"`, `promptBackupPassword`,
+	} {
+		if !strings.Contains(ui, want) {
+			t.Fatalf("ui missing settings/config backup piece: %s", want)
 		}
 	}
 }

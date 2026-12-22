@@ -33,26 +33,34 @@ static binary, no database server, no CDN assets, coalesced writes.
 
 ### Run with Docker Compose
 
+The image is published to GitHub Container Registry at
+`ghcr.io/alxvw/model-router`. It is **private** for now: sign in first with a
+GitHub token that has `read:packages` (skip the login step once the package is
+made public).
+
 ```sh
-ADMIN_PASSWORD='change-this' docker compose up -d --build
+docker login ghcr.io
+ADMIN_PASSWORD='change-this' docker compose up -d
 ```
 
-The included `docker-compose.yml` builds the image, maps port `8471`, and keeps
-state in the `modelrouter-data` volume. Set `ADMIN_PASSWORD` (and optionally
-`MODELROUTER_MASTER_KEY`) in a local `.env` file or the environment.
+The included `docker-compose.yml` pulls the GHCR image, maps port `8471`, and
+keeps state in the `modelrouter-data` volume. Set `ADMIN_PASSWORD` (and
+optionally `MODELROUTER_MASTER_KEY`) in a local `.env` file or the environment.
 
 ### Run with Docker
 
 ```sh
-docker build -t model-router .
+docker login ghcr.io   # only while the package is private
+docker pull ghcr.io/alxvw/model-router:latest
 docker run -d --name model-router -p 8471:8471 \
   -v modelrouter-data:/data \
   -e ADMIN_PASSWORD='change-this' \
-  model-router
+  ghcr.io/alxvw/model-router:latest
 ```
 
 Add `-e MODELROUTER_MASTER_KEY=...` to supply a fixed encryption key; otherwise
-a `master.key` is generated inside the volume.
+a `master.key` is generated inside the volume. To build the image locally
+instead, run `docker build -t model-router:local .` and use that tag.
 
 ### Run the binary
 
@@ -165,6 +173,12 @@ Everything is embedded in the binary — `ui.html`, `login.html`, `favicon.svg`,
   CSS `backdrop-filter: blur(...)`; all dropdowns are custom searchable HTML
   comboboxes, not native browser selects. Applied before first paint; subtle
   motion disabled under `prefers-reduced-motion`.
+- **Settings:** admin-only **Export configuration** / **Import configuration**.
+  Export asks for a password, encrypts providers, provider keys (with API
+  keys), router keys, accounts and hidden models into a downloadable file
+  (password-derived AES-256-GCM; excludes request history and sessions).
+  Import asks for the same password and replaces this instance's
+  configuration; browser appearance/theme settings are per-browser.
 
 ## Limits, probing & verification
 
@@ -321,9 +335,12 @@ make armv7 arm64  # modelrouter-linux-armv7 / modelrouter-linux-arm64
   user `modelrouter`, data in `/var/lib/model-router`, binary
   `/usr/local/bin/modelrouter`). Point `EnvironmentFile=-/etc/default/model-router`
   at secrets such as `ADMIN_PASSWORD` and optionally `MODELROUTER_MASTER_KEY`.
-- **Docker:** `docker build -t model-router .` then run with
-  `-p 8471:8471 -v modelrouter-data:/data -e ADMIN_PASSWORD=…`. The image is
-  `scratch` + the static binary + `/licenses`.
+- **Docker / GHCR:** GitHub Actions (`.github/workflows/ghcr.yml`) publishes
+  multi-arch `linux/amd64`, `linux/arm64` and `linux/arm/v7` images to
+  `ghcr.io/alxvw/model-router` on pushes to `main` and `v*` tags (or manual
+  workflow dispatch); the package is private for now. Build locally with
+  `docker build -t model-router:local .`; the image is `scratch` + the static
+  binary + `/licenses`.
 - The UI prints the LAN URL on startup; use `HOST=127.0.0.1` for local-only.
 
 ## Development
