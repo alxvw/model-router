@@ -1,0 +1,16 @@
+services:
+  model-router:
+    build: .
+    image: model-router:latest
+    container_name: model-router
+    ports:
+      - "8471:8471"
+    volumes:
+      - modelrouter-data:/data
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-change-this}
+      MODELROUTER_MASTER_KEY: ${MODELROUTER_MASTER_KEY:-}
+    restart: unless-stopped
+
+volumes:
+  modelrouter-data:

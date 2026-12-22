@@ -31,10 +31,37 @@ static binary, no database server, no CDN assets, coalesced writes.
 
 ## Quick start
 
+### Run with Docker Compose
+
+```sh
+ADMIN_PASSWORD='change-this' docker compose up -d --build
+```
+
+The included `docker-compose.yml` builds the image, maps port `8471`, and keeps
+state in the `modelrouter-data` volume. Set `ADMIN_PASSWORD` (and optionally
+`MODELROUTER_MASTER_KEY`) in a local `.env` file or the environment.
+
+### Run with Docker
+
+```sh
+docker build -t model-router .
+docker run -d --name model-router -p 8471:8471 \
+  -v modelrouter-data:/data \
+  -e ADMIN_PASSWORD='change-this' \
+  model-router
+```
+
+Add `-e MODELROUTER_MASTER_KEY=...` to supply a fixed encryption key; otherwise
+a `master.key` is generated inside the volume.
+
+### Run the binary
+
 ```sh
 make build       # or: go build -o modelrouter .
 ./modelrouter    # prints e.g. http://192.168.x.x:8471 (LAN IP, port 8471)
 ```
+
+Then:
 
 1. Open the web UI and add provider keys under **Provider keys**. API keys are
    optional for keyless providers; each new key is probed and its models are
