@@ -3,7 +3,7 @@ services:
     image: ghcr.io/alxvw/model-router:latest
     container_name: model-router
     ports:
-      - "127.0.0.1:8471:8471"
+      - "8471:8471"
     volumes:
       - modelrouter-data:/data
     environment:

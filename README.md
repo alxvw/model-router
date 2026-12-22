@@ -40,7 +40,7 @@ services:
     image: ghcr.io/alxvw/model-router:latest
     container_name: model-router
     ports:
-      - "127.0.0.1:8471:8471"
+      - "8471:8471"
     volumes:
       - modelrouter-data:/data
     environment:
@@ -64,7 +64,7 @@ volumes:
 ### Run with Docker
 
 ```sh
-docker run -d --name model-router -p 127.0.0.1:8471:8471 \
+docker run -d --name model-router -p 8471:8471 \
   -v modelrouter-data:/data \
   -e ADMIN_PASSWORD="${ADMIN_PASSWORD:?set ADMIN_PASSWORD}" \
   -e MODELROUTER_MASTER_KEY="${MODELROUTER_MASTER_KEY:-}" \
@@ -76,8 +76,10 @@ docker run -d --name model-router -p 127.0.0.1:8471:8471 \
 Both examples require a strong `ADMIN_PASSWORD` (set it in `.env`/the
 environment). They also pass `MODELROUTER_MASTER_KEY` through when set; leave
 it empty to generate `master.key` inside the volume (back that file up), or
-set a fixed 64-hex key/passphrase. Both publish only on `127.0.0.1`; expose it
-through a TLS reverse proxy. To build locally instead, run
+set a fixed 64-hex key/passphrase. Both publish port `8471`; access is gated
+by `ALLOWED_HOSTS` (defaults to `127.0.0.1,localhost`). Set it to your LAN
+host or public domain when accessing remotely, and expose it through a TLS
+reverse proxy. To build locally instead, run
 `docker build -t model-router:local .`.
 
 ### Run the binary
@@ -416,8 +418,9 @@ make armv7 arm64  # modelrouter-linux-armv7 / modelrouter-linux-arm64
   workflow dispatch); the package is public at
   `ghcr.io/alxvw/model-router`. The final image is
   `scratch` + the static binary + CA certificates + `/licenses`, runs as
-  numeric UID `65532`, and Compose publishes only `127.0.0.1` with a read-only
-  root filesystem and dropped capabilities. Build locally with
+  numeric UID `65532`, and Compose runs with a read-only root filesystem and
+  dropped capabilities while `ALLOWED_HOSTS` restricts accepted Host headers.
+  Build locally with
   `docker build -t model-router:local .`.
 - **First start without `ADMIN_PASSWORD`:** the generated bootstrap password is
   written to `<data dir>/bootstrap-password.txt` (mode `0600`) and is not
