@@ -33,25 +33,27 @@ static binary, no database server, no CDN assets, coalesced writes.
 
 ### Run with Docker Compose
 
-The image is published to GitHub Container Registry at
-`ghcr.io/alxvw/model-router`. It is **private** for now: sign in first with a
-GitHub token that has `read:packages` (skip the login step once the package is
-made public).
+```yaml
+services:
+  model-router:
+    image: ghcr.io/alxvw/model-router:latest
+    container_name: model-router
+    ports:
+      - "8471:8471"
+    volumes:
+      - modelrouter-data:/data
+    environment:
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-change-this}
+      MODELROUTER_MASTER_KEY: ${MODELROUTER_MASTER_KEY:-}
+    restart: unless-stopped
 
-```sh
-docker login ghcr.io
-ADMIN_PASSWORD='change-this' docker compose up -d
+volumes:
+  modelrouter-data:
 ```
-
-The included `docker-compose.yml` pulls the GHCR image, maps port `8471`, and
-keeps state in the `modelrouter-data` volume. Set `ADMIN_PASSWORD` (and
-optionally `MODELROUTER_MASTER_KEY`) in a local `.env` file or the environment.
 
 ### Run with Docker
 
 ```sh
-docker login ghcr.io   # only while the package is private
-docker pull ghcr.io/alxvw/model-router:latest
 docker run -d --name model-router -p 8471:8471 \
   -v modelrouter-data:/data \
   -e ADMIN_PASSWORD='change-this' \
