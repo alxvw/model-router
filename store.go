@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -754,7 +756,9 @@ func newID() string {
 
 func LoadStore(path string, masterKey []byte) (*Store, error) {
 	s := &Store{path: path, masterKey: masterKey, indexStale: true}
-	b, err := os.ReadFile(path)
+	// Stream-decode from a small buffer so loading a large data.json does not
+	// hold both the raw bytes and the decoded store in memory at once.
+	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			s.data.Version = 1
@@ -762,12 +766,18 @@ func LoadStore(path string, masterKey []byte) (*Store, error) {
 		}
 		return nil, err
 	}
-	if len(b) == 0 {
-		s.data.Version = 1
-		return s, nil
-	}
-	if err := json.Unmarshal(b, &s.data); err != nil {
+	defer f.Close()
+	dec := json.NewDecoder(bufio.NewReaderSize(f, 32<<10))
+	if err := dec.Decode(&s.data); err != nil {
+		if errors.Is(err, io.EOF) {
+			s.data.Version = 1
+			return s, nil
+		}
 		return nil, fmt.Errorf("corrupt data file %s: %w", path, err)
+	}
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, fmt.Errorf("corrupt data file %s: trailing data", path)
 	}
 	// Migrate any legacy plaintext secrets to ciphertext, then drop them.
 	for _, k := range s.data.Upstream {
@@ -914,7 +924,8 @@ func (s *Store) trimEventsLocked() {
 
 // Flush writes data.json atomically (tmp + rename, 0600). The dirty flag is
 // cleared under the lock after snapshotting so mutations during the write
-// re-set it; failures restore dirty so the next flush retries.
+// re-set it; failures restore dirty so the next flush retries. The snapshot is
+// streamed through a small buffer instead of marshaling a second full copy.
 func (s *Store) Flush() error {
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
@@ -928,39 +939,42 @@ func (s *Store) Flush() error {
 	snap := snapshotStoreFileLocked(&s.data)
 	s.dirty = false
 	s.mu.Unlock()
-	b, err := json.Marshal(&snap)
-	if err != nil {
-		s.flushFailed()
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
-		s.flushFailed()
-		return err
-	}
-	tmp := s.path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		s.flushFailed()
-		return err
-	}
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		s.flushFailed()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		s.flushFailed()
-		return err
-	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		s.flushFailed()
-		return err
-	}
-	if err := os.Chmod(s.path, 0o600); err != nil {
+	if err := writeStoreSnapshot(s.path, &snap); err != nil {
 		s.flushFailed()
 		return err
 	}
 	return nil
+}
+
+func writeStoreSnapshot(path string, snap *storeFile) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	bw := bufio.NewWriterSize(f, 32<<10)
+	if err := json.NewEncoder(bw).Encode(snap); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := bw.Flush(); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Chmod(path, 0o600)
 }
 
 func (s *Store) flushFailed() {

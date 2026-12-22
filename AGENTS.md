@@ -67,11 +67,12 @@ attribution; both files are embedded and served at `/license` and
   (`BeginAttempt`/`EndAttempt` in `tryOnce` and `tryStream`); `planAutoAttempts`
   subtracts 8 per active model from `modelAutoRank`, and `candidatesFor` sorts
   idle keys before TPS. Transports allow 256 idle / 64 per host, HTTP/2,
-  GCPercent 100 / 384 MB soft limit. Short (<10m) recovery (probe, request or
-  verify) sets `SkipVerifyUntil = now+10m`; `resumeUnverified` skips keys until
-  then. `Flush` serializes via `flushMu`, snapshots under the lock and marshals
-  outside it, restoring `dirty` if a write fails. HTTP server sets a 60s
-  `ReadTimeout` and 1 MiB header cap.
+  GCPercent 100 / 128 MB soft heap limit. Short (<10m) recovery (probe, request
+  or verify) sets `SkipVerifyUntil = now+10m`; `resumeUnverified` skips keys
+  until then. `LoadStore` stream-decodes `data.json`; `Flush` serializes via
+  `flushMu`, snapshots under the lock and streams JSON to `.tmp` through a
+  32 KiB buffer outside the lock, restoring `dirty` if a write fails. HTTP
+  server sets a 60s `ReadTimeout` and 1 MiB header cap.
 - **Throughput:** `RecordThroughput` keeps an EWMA of completion tokens/sec per
   key+raw model (`UpstreamKey.ModelTPS`, ignored for <3 tokens or <20 ms).
   `CandidatesFor()` ranks available candidates by `Attempt.TPS` descending
@@ -255,14 +256,18 @@ attribution; both files are embedded and served at `/license` and
   SHA-256 key). Payload includes provider secrets (re-encrypted under the
   target instance's master key on import), router key hashes, account password
   hashes and hidden models; excludes request events and sessions.
-- Writes are coalesced (10s flusher + sync flush on key/account CRUD); the
-  store `dirty` flag cleared under lock in `Flush()` — preserve that pattern.
+- Writes are throttled: the background flusher runs every `FLUSH_INTERVAL`
+  (default 15m) and only writes when dirty; key/account/provider/config CRUD
+  and startup migrations call `Flush()` synchronously, and graceful shutdown
+  flushes. The store `dirty` flag is cleared under lock in `Flush()` — preserve
+  that pattern.
 
 ## Config (env)
 
 `HOST` (default `0.0.0.0`), `PORT` (default `8471`), `DATA_DIR`/`DATA_FILE`,
 `MODELROUTER_MASTER_KEY`, `ADMIN_PASSWORD` (unset = generated per run, printed),
-`PROBE_INTERVAL` (5m), `PROBE_TIMEOUT` (10s), `UPSTREAM_TIMEOUT` (120s).
+`PROBE_INTERVAL` (5m), `PROBE_TIMEOUT` (10s), `UPSTREAM_TIMEOUT` (120s),
+`FLUSH_INTERVAL` (15m).
 
 ## Conventions
 

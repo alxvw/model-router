@@ -18,6 +18,7 @@ static binary, no database server, no CDN assets, coalesced writes.
 ## Contents
 
 - [Quick start](#quick-start)
+- [System requirements](#system-requirements)
 - [API](#api)
 - [Routing, benchmarks, thinking](#routing-benchmarks-thinking)
 - [Web UI](#web-ui)
@@ -57,12 +58,15 @@ volumes:
 docker run -d --name model-router -p 8471:8471 \
   -v modelrouter-data:/data \
   -e ADMIN_PASSWORD='change-this' \
+  -e MODELROUTER_MASTER_KEY="${MODELROUTER_MASTER_KEY:-}" \
   ghcr.io/alxvw/model-router:latest
 ```
 
-Add `-e MODELROUTER_MASTER_KEY=...` to supply a fixed encryption key; otherwise
-a `master.key` is generated inside the volume. To build the image locally
-instead, run `docker build -t model-router:local .` and use that tag.
+Both the Compose file and Docker command pass `MODELROUTER_MASTER_KEY` through
+when it is set in the environment; leave it unset or empty and a `master.key`
+is generated inside the volume. Back up `master.key` if you rely on it, or set
+a fixed 64-hex key/passphrase. To build the image locally instead, run
+`docker build -t model-router:local .` and use that tag.
 
 ### Run the binary
 
@@ -88,6 +92,23 @@ curl http://192.168.x.x:8471/v1/chat/completions \
 
 While no router key exists the API is open to anyone who can reach the host —
 create a key before exposing it.
+
+## System requirements
+
+| Resource | Requirement |
+|---|---|
+| CPU | Linux `amd64`, `arm64` or `armv7`; one core is sufficient (low-power ARM boards work) |
+| Memory | ~32 MB typical RSS; 64 MB minimum, 128 MB recommended (soft Go heap limit is 128 MB) |
+| Disk | ~10 MB for the static binary or container image; allow ~30 MB free for the data directory (`data.json` request history is capped at 10 MB, plus a temporary snapshot during flush) |
+| Network | Outbound HTTPS to provider APIs; inbound TCP `8471` for the UI/API (put behind a TLS reverse proxy before exposing it publicly) |
+| Runtime | No database or external runtime required; static binary with Docker or systemd optional; Go 1.23+ only to build; modern JS-capable browser for the web UI |
+
+Runtime state (request history, counters, health/model checks) is written to
+disk only every `FLUSH_INTERVAL` (default 15m), and on graceful shutdown;
+configuration, key and account edits flush immediately. An unclean shutdown or
+power loss can lose up to one flush interval of history/counters, not saved
+configuration. Loading and saving `data.json` stream through small buffers to
+keep memory low.
 
 ## API
 
@@ -199,7 +220,8 @@ Everything is embedded in the binary — `ui.html`, `login.html`, `favicon.svg`,
   automatically re-verifying every model.
 - **Concurrency:** in-flight attempts are tracked per key/model and spread
   bursts across idle keys/models; transports allow 256 idle / 64 per-host
-  connections with HTTP/2 and 384 MB GC headroom.
+  connections with HTTP/2; memory stays low through a 128 MB soft heap limit
+  and streamed store loading/saving.
 
 ## Security
 
@@ -326,6 +348,7 @@ TokenRouter.io `https://api.tokenrouter.io/v1`, Zhipu international
 | `PROBE_INTERVAL` | `5m` | Periodic probe interval |
 | `PROBE_TIMEOUT` | `10s` | Per-key probe timeout |
 | `UPSTREAM_TIMEOUT` | `120s` | Non-streaming upstream timeout |
+| `FLUSH_INTERVAL` | `15m` | Runtime state write interval (history/counters/health); config/account edits flush immediately |
 
 ## Deployment
 
@@ -362,7 +385,9 @@ thinking modes, benchmark fallback, concurrency and license endpoints. See
 **Known limits:** token counts fall back to chars/4 estimates when a provider
 omits `usage`; Anthropic/Responses translations drop output reasoning blocks,
 documents and server tools; `data.json` is the whole database (don't hand-edit
-while running); duplicate provider secrets (same provider + key) are rejected.
+while running); an unclean shutdown can lose up to `FLUSH_INTERVAL` (default
+15m) of runtime history/counters/health state; duplicate provider secrets (same
+provider + key) are rejected.
 
 ## License
 

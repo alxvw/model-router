@@ -51,13 +51,14 @@ type Config struct {
 	ProbeInterval          time.Duration
 	ProbeTimeout           time.Duration
 	UpstreamTimeout        time.Duration
+	FlushInterval          time.Duration
 	AdminPassword          string
 	AdminPasswordGenerated bool
 }
 
 func envDuration(name string, def time.Duration) time.Duration {
 	if v := os.Getenv(name); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
 			return d
 		}
 	}
@@ -95,6 +96,7 @@ func loadConfig() Config {
 		ProbeInterval:          envDuration("PROBE_INTERVAL", 5*time.Minute),
 		ProbeTimeout:           envDuration("PROBE_TIMEOUT", 10*time.Second),
 		UpstreamTimeout:        envDuration("UPSTREAM_TIMEOUT", 120*time.Second),
+		FlushInterval:          envDuration("FLUSH_INTERVAL", 15*time.Minute),
 		AdminPassword:          pw,
 		AdminPasswordGenerated: generated,
 	}
@@ -1947,7 +1949,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 
 func main() {
 	debug.SetGCPercent(100)
-	debug.SetMemoryLimit(384 << 20) // headroom for high concurrency without GC thrash
+	debug.SetMemoryLimit(128 << 20) // soft heap cap keeps RSS low without blocking bursts
 	cfg := loadConfig()
 	dataDir := filepath.Dir(cfg.DataFile)
 	masterKey, err := loadMasterKey(dataDir)
@@ -1958,14 +1960,18 @@ func main() {
 	if err != nil {
 		log.Fatalf("load store: %v", err)
 	}
+	if err := store.Flush(); err != nil { // persist migrations before traffic starts
+		log.Printf("initial store flush: %v", err)
+	}
 	srv := NewServer(cfg, store)
 	if cfg.AdminPasswordGenerated {
 		log.Printf("admin password (generated for this run): %s", cfg.AdminPassword)
 	}
 
-	// Background: coalesced flush (SD wear), periodic probe of all keys.
+	// Background: low-frequency coalesced flush (minimizes SD/SSD wear; config
+	// CRUD endpoints still flush synchronously) and periodic probing.
 	go func() {
-		t := time.NewTicker(10 * time.Second)
+		t := time.NewTicker(cfg.FlushInterval)
 		defer t.Stop()
 		for range t.C {
 			_ = store.Flush()

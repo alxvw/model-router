@@ -321,7 +321,7 @@ func addKey(t *testing.T, srv *Server, store *Store, label, secret, base string)
 // ---------- slice 0: config, crypto, shell ----------
 
 func TestConfigDefaults(t *testing.T) {
-	for _, k := range []string{"HOST", "PORT", "DATA_DIR", "DATA_FILE", "ADMIN_PASSWORD", "PROBE_INTERVAL", "PROBE_TIMEOUT", "UPSTREAM_TIMEOUT"} {
+	for _, k := range []string{"HOST", "PORT", "DATA_DIR", "DATA_FILE", "ADMIN_PASSWORD", "PROBE_INTERVAL", "PROBE_TIMEOUT", "UPSTREAM_TIMEOUT", "FLUSH_INTERVAL"} {
 		t.Setenv(k, "")
 	}
 	cfg := loadConfig()
@@ -331,9 +331,18 @@ func TestConfigDefaults(t *testing.T) {
 	if cfg.DataFile != "data/data.json" {
 		t.Fatalf("DataFile = %q", cfg.DataFile)
 	}
-	if cfg.ProbeInterval != 5*time.Minute || cfg.ProbeTimeout != 10*time.Second || cfg.UpstreamTimeout != 120*time.Second {
-		t.Fatalf("durations = %v/%v/%v", cfg.ProbeInterval, cfg.ProbeTimeout, cfg.UpstreamTimeout)
+	if cfg.ProbeInterval != 5*time.Minute || cfg.ProbeTimeout != 10*time.Second || cfg.UpstreamTimeout != 120*time.Second || cfg.FlushInterval != 15*time.Minute {
+		t.Fatalf("durations = %v/%v/%v/%v", cfg.ProbeInterval, cfg.ProbeTimeout, cfg.UpstreamTimeout, cfg.FlushInterval)
 	}
+	t.Setenv("FLUSH_INTERVAL", "2m")
+	if got := loadConfig().FlushInterval; got != 2*time.Minute {
+		t.Fatalf("FLUSH_INTERVAL = %v", got)
+	}
+	t.Setenv("FLUSH_INTERVAL", "-1s")
+	if got := loadConfig().FlushInterval; got != 15*time.Minute {
+		t.Fatalf("invalid FLUSH_INTERVAL fallback = %v", got)
+	}
+	t.Setenv("FLUSH_INTERVAL", "")
 	if cfg.AdminPassword == "" || !cfg.AdminPasswordGenerated || !strings.HasPrefix(cfg.AdminPassword, "fradm-") {
 		t.Fatalf("generated admin password = %q (generated=%v)", cfg.AdminPassword, cfg.AdminPasswordGenerated)
 	}
@@ -1237,6 +1246,16 @@ func TestPersistenceAndLegacyMigration(t *testing.T) {
 	_ = os.WriteFile(badPath, []byte("{not json"), 0o600)
 	if _, err := LoadStore(badPath, master); err == nil || !strings.Contains(err.Error(), "corrupt data file") {
 		t.Fatalf("corrupt load err = %v", err)
+	}
+	trailingPath := filepath.Join(t.TempDir(), "data.json")
+	_ = os.WriteFile(trailingPath, []byte(`{"version":1} {"extra":true}`), 0o600)
+	if _, err := LoadStore(trailingPath, master); err == nil || !strings.Contains(err.Error(), "corrupt data file") {
+		t.Fatalf("trailing data load err = %v", err)
+	}
+	emptyPath := filepath.Join(t.TempDir(), "data.json")
+	_ = os.WriteFile(emptyPath, nil, 0o600)
+	if st, err := LoadStore(emptyPath, master); err != nil || st == nil {
+		t.Fatalf("empty data file load = %v, %v", st, err)
 	}
 }
 
