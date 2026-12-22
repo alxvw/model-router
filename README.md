@@ -413,8 +413,8 @@ make armv7 arm64  # modelrouter-linux-armv7 / modelrouter-linux-arm64
 - **Docker / GHCR:** GitHub Actions (`.github/workflows/ghcr.yml`) publishes
   multi-arch `linux/amd64`, `linux/arm64` and `linux/arm/v7` images to
   `ghcr.io/alxvw/model-router` on pushes to `main` and `v*` tags (or manual
-  workflow dispatch); the package is private for now (authenticate with a
-  GitHub token that has `read:packages` when pulling). The final image is
+  workflow dispatch); the package is public at
+  `ghcr.io/alxvw/model-router`. The final image is
   `scratch` + the static binary + CA certificates + `/licenses`, runs as
   numeric UID `65532`, and Compose publishes only `127.0.0.1` with a read-only
   root filesystem and dropped capabilities. Build locally with
