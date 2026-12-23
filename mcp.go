@@ -111,7 +111,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request, p *principal)
 		writeRPC(w, env.ID, map[string]any{
 			"protocolVersion": params.ProtocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
-			"serverInfo":      map[string]any{"name": "model-router", "version": "1.0.0"},
+			"serverInfo":      map[string]any{"name": "model-router", "version": "1.0.1"},
 		})
 	case "ping":
 		writeRPC(w, env.ID, map[string]any{})
