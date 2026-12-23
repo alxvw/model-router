@@ -268,9 +268,9 @@ attribution; both files are embedded and served at `/license` and
   and bootstrap sessions are bound to the `ADMIN_PASSWORD` fingerprint.
   Disabling an account or importing config clears sessions.
 - Account passwords: PBKDF2-HMAC-SHA256 (210k iterations) for new/reset
-  accounts; legacy salted iterated SHA-256 (100k) still verifies, never
-  returned. Login/Basic checks are throttled (per IP/user) with dummy
-  derivations for unknown/disabled usernames.
+  accounts; legacy salted iterated SHA-256 (>=100k) still verifies and is
+  rehashed on successful login; checks pad one PBKDF2 + one legacy derivation
+  for legacy/PBKDF2/unknown usernames (timing parity). Never returned plaintext.
 - Transport/CSRF: default `HOST=127.0.0.1`; `HOST=0.0.0.0` is explicit. Cookies
   are `HttpOnly`, `SameSite=Strict`, `Secure` under built-in HTTPS.
   Mutations require full same-origin `Origin`/`Sec-Fetch-Site`/`Referer`
@@ -286,24 +286,35 @@ attribution; both files are embedded and served at `/license` and
   and `/favicon.svg` are GET/HEAD only, `/healthz` returns only `status`, and
   route-level errors use Anthropic/SystemOne shapes on those `/v1` endpoints.
   Login uses a bounded 8 KiB form parser with control-char/UTF-8 rejection;
-  auth throttling uses uniform per-IP/per-username sliding 5-minute windows plus
-  a shared per-IP bootstrap bucket (no account-existence branch), capped
-  15-minute lockouts and `Retry-After`, and invalid `/v1` router-key attempts
-  are checked/recorded atomically after key validation so valid keys still pass
-  from a throttled IP. Legacy unsalted bootstrap session rows are purged on
-  load (new fingerprints carry `hmac:v1:`). `reqSem` caps total in-flight
-  handlers but exempts `/login` and static/health routes; `/login` has a
-  per-IP active-read cap (`maxLoginPerIP`), and write deadlines/upstream stream
-  idle timeouts are bounded. A downstream client disconnect or write timeout is
-  wrapped as `clientStreamError` and not counted as a provider failure;
-  upstream read failures/SSE error events are logged and marked error. Login
-  duplicate `Authorization`/`x-api-key` and other security headers are rejected,
-  `/favicon.ico` is GET/HEAD only, static HEAD responses set `Content-Length`,
-  CSP hashes are deduplicated, COOP/CORP headers are set, and wrong `/v1`
-  methods return 405 in the endpoint's error shape.
+  auth throttling uses uniform per-IP (limit 40) and per-(IP, username) (limit
+  8) sliding 5-minute windows with no account-existence branch, capped
+  15-minute lockouts and `Retry-After`; concurrent failures open only one block
+  step (`blocks`/`lastBlock` reset after 30m, no burst jump to the cap), and a
+  successful login clears only the username bucket so the shared IP counter
+  decays. Legacy accounts require >=100k iterations and login checks pad one
+  PBKDF2 plus one legacy derivation across legacy/PBKDF2/unknown paths.
+  Invalid `/v1` router-key attempts are checked/recorded atomically after key
+  validation so valid keys still pass from a throttled IP. Legacy unsalted
+  bootstrap session rows are purged on load (new fingerprints carry
+  `hmac:v1:`). `reqSem` caps total in-flight handlers but exempts `/login` and
+  static/health routes; `/login` has a per-IP active-read cap
+  (`maxLoginPerIP`), the listener caps open connections (`maxConns`),
+  unsafe API/MCP/v1 bodies always require JSON `Content-Type` (even empty),
+  and write deadlines/upstream stream idle timeouts are bounded. A downstream
+  client disconnect or write timeout is wrapped as `clientStreamError` and not
+  counted as a provider failure; upstream read failures/SSE error events are
+  logged and marked error. Duplicate `Origin`/`Sec-Fetch-Site`/`Referer`/
+  `Content-Type`/`Authorization`/`x-api-key` headers and invalid/conflicting
+  `Referer` values are rejected, `/favicon.ico` and `/license`/`/third-party-notices`
+  are GET/HEAD only (405 + `Allow`), `HEAD /login` mirrors GET, static HEAD
+  responses set `Content-Length`, CSP hashes are deduplicated, COOP/CORP
+  headers are set, `/` redirects carry `no-store`, and wrong `/v1` methods
+  return 405 in the endpoint's error shape (`/v1/systemone/*` keeps SystemOne).
 - Upstream SSRF: `validBaseURL` rejects credentials/query/fragment; upstream
   dialer blocks loopback/private/link-local/metadata/CGNAT/benchmarking/
-  documentation/broadcast IPs unless `ALLOW_PRIVATE_UPSTREAMS=1`; redirects
+  documentation/broadcast IPs plus IPv6 transition/reserved prefixes (NAT64,
+  6to4, Teredo, deprecated site-local/compatible, 6bone) unless
+  `ALLOW_PRIVATE_UPSTREAMS=1`; redirects
   limited to same host+scheme; dial/TLS/header timeouts and response-header
   size cap. Upstream error bodies are scrubbed of the attempted provider secret
   (including JSON-escaped form) at the `tryOnce`/`tryStream`/probe/test/benchmark

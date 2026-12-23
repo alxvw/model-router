@@ -19,6 +19,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -274,12 +275,20 @@ const (
 	maxLoginForm   = 8 << 10
 	maxLoginFields = 8
 	maxLoginPerIP  = 8
+	maxConns       = 2048
 )
 
 type authFailure struct {
 	failures     int
 	windowStart  time.Time
 	blockedUntil time.Time
+	blocks       int
+	lastBlock    time.Time
+}
+
+type authBucket struct {
+	key   string
+	limit int
 }
 
 // benchStatus is the live state of the background speed benchmark job.
@@ -293,6 +302,24 @@ type benchStatus struct {
 }
 
 var errBlockedUpstream = errors.New("blocked upstream destination")
+
+// blockedV6Prefixes covers IPv4-transition, benchmarking, documentation,
+// discard, deprecated site-local, and reserved IPv6 ranges that must not be
+// reached from user-supplied provider URLs.
+var blockedV6Prefixes = []netip.Prefix{
+	netip.MustParsePrefix("::/96"),        // IPv4-compatible (deprecated)
+	netip.MustParsePrefix("64:ff9b::/96"), // NAT64
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("100::/64"),    // discard
+	netip.MustParsePrefix("2001::/32"),   // Teredo
+	netip.MustParsePrefix("2001:2::/48"), // benchmarking
+	netip.MustParsePrefix("2001:10::/28"),
+	netip.MustParsePrefix("2001:20::/28"),
+	netip.MustParsePrefix("2001:db8::/32"), // documentation
+	netip.MustParsePrefix("2002::/16"),     // 6to4
+	netip.MustParsePrefix("3ffe::/16"),     // 6bone
+	netip.MustParsePrefix("fec0::/10"),     // site-local (deprecated)
+}
 
 func blockedPublicIP(ip net.IP) bool {
 	if ip == nil {
@@ -316,6 +343,12 @@ func blockedPublicIP(ip net.IP) bool {
 			return true
 		case v4[0] == 203 && v4[1] == 0 && v4[2] == 113: // TEST-NET-3
 			return true
+		}
+	} else if addr, ok := netip.AddrFromSlice(ip); ok {
+		for _, p := range blockedV6Prefixes {
+			if p.Contains(addr) {
+				return true
+			}
 		}
 	}
 	return false
@@ -439,7 +472,13 @@ func (s *Server) checkCredentials(user, pass string) (*principal, string) {
 		}
 	}
 	if acct, found := s.store.AccountByUsername(user); found && acct.Enabled {
-		if verifyAccountPassword(acct, pass) {
+		ok := verifyAccountPassword(acct, pass)
+		if acct.KDF == "" || acct.KDF == accountKDFLegacy {
+			_ = verifyDummyPassword(pass)
+		} else {
+			padLegacyHash(pass)
+		}
+		if ok {
 			if acct.KDF != accountKDFPBKDF2 || acct.Iterations < pbkdf2Iterations {
 				s.store.UpgradeAccountPassword(acct.ID, pass)
 			}
@@ -447,9 +486,10 @@ func (s *Server) checkCredentials(user, pass string) (*principal, string) {
 		}
 		return nil, fail
 	}
-	// Unknown/disabled accounts still pay for a dummy derivation so response
-	// timing does not reveal valid usernames.
+	// Unknown/disabled accounts still pay for both derivations so response
+	// timing does not reveal valid usernames or their legacy KDF.
 	_ = verifyDummyPassword(pass)
+	padLegacyHash(pass)
 	return nil, fail
 }
 
@@ -476,6 +516,10 @@ func (f *authFailure) blocked(now time.Time) (bool, time.Duration) {
 		f.failures = 0
 		f.windowStart = time.Time{}
 	}
+	if !f.lastBlock.IsZero() && now.Sub(f.lastBlock) > 30*time.Minute {
+		f.blocks = 0
+		f.lastBlock = time.Time{}
+	}
 	return false, 0
 }
 
@@ -488,7 +532,13 @@ func (f *authFailure) record(now time.Time, limit int) {
 	if f.failures < limit {
 		return
 	}
-	exp := f.failures - limit
+	// Concurrent failures can all pass authAllowed before the first record;
+	// only the first one opens a block so a burst cannot jump straight to 15m.
+	if now.Before(f.blockedUntil) {
+		return
+	}
+	f.blocks++
+	exp := f.blocks - 1
 	if exp > 5 {
 		exp = 5
 	}
@@ -496,9 +546,8 @@ func (f *authFailure) record(now time.Time, limit int) {
 	if d := until.Sub(now); d > authBlockCap {
 		until = now.Add(authBlockCap)
 	}
-	if until.After(f.blockedUntil) {
-		f.blockedUntil = until
-	}
+	f.blockedUntil = until
+	f.lastBlock = now
 }
 
 func setRetryAfter(w http.ResponseWriter, wait time.Duration) {
@@ -538,31 +587,15 @@ func (s *Server) leaveLogin(r *http.Request) {
 	}
 }
 
-// authKeys returns the sliding-window buckets used for an auth failure:
-// per-IP, per-submitted-username (uniform regardless of whether the account
-// exists), and one shared bootstrap bucket per IP so rotating usernames cannot
-// bypass per-user throttling.
-func (s *Server) authKeys(r *http.Request, user string) []struct {
-	key   string
-	limit int
-} {
+// authKeys returns the sliding-window buckets for a submitted username:
+// per-IP and per-(IP, submitted username), applied identically whether or not
+// the account exists so throttling cannot be used as an account oracle.
+func (s *Server) authKeys(r *http.Request, user string) []authBucket {
 	ip := s.authRemoteIP(r)
-	keys := []struct {
-		key   string
-		limit int
-	}{{ip, authIPLimit}}
+	keys := []authBucket{{ip, authIPLimit}}
 	if user != "" {
 		u := strings.ToLower(strings.TrimSpace(user))
-		keys = append(keys, struct {
-			key   string
-			limit int
-		}{ip + "|" + u, authUserLimit})
-	}
-	if s.cfg.AdminPassword != "" {
-		keys = append(keys, struct {
-			key   string
-			limit int
-		}{ip + "|!bootstrap", authUserLimit})
+		keys = append(keys, authBucket{ip + "|" + u, authUserLimit})
 	}
 	return keys
 }
@@ -609,11 +642,17 @@ func (s *Server) noteAuthFailure(r *http.Request, user string) {
 	}
 }
 
+// clearAuthFailures clears only the submitted username bucket; shared IP
+// counters are left to decay so one valid account cannot reset the IP-wide
+// brute-force budget.
 func (s *Server) clearAuthFailures(r *http.Request, user string) {
-	s.authMu.Lock()
-	for _, item := range s.authKeys(r, user) {
-		delete(s.authFails, item.key)
+	if user == "" {
+		return
 	}
+	ip := s.authRemoteIP(r)
+	key := ip + "|" + strings.ToLower(strings.TrimSpace(user))
+	s.authMu.Lock()
+	delete(s.authFails, key)
 	s.authMu.Unlock()
 }
 
@@ -2557,8 +2596,9 @@ func parseLoginForm(body []byte) (user, pass string, ok bool) {
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
-	case http.MethodGet:
+	case http.MethodGet, http.MethodHead:
 		if s.uiPrincipal(r) != nil {
+			w.Header().Set("Cache-Control", "no-store")
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
@@ -2636,13 +2676,15 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		s.setSessionCookie(w, r, tok, int(sessionTTL/time.Second))
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	default:
-		w.WriteHeader(http.StatusMethodNotAllowed)
+		w.Header().Set("Allow", "GET, HEAD, POST")
+		writeHTML(w, http.StatusMethodNotAllowed, renderLoginPage("Method not allowed.", ""))
 	}
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
+		w.Header().Set("Allow", "POST")
+		writeHTML(w, http.StatusMethodNotAllowed, renderLoginPage("Method not allowed.", ""))
 		return
 	}
 	if s.destroySession(r) {
@@ -2662,7 +2704,7 @@ func isUnsafeMethod(method string) bool {
 
 func errorFormatForRequest(r *http.Request) errFormat {
 	path := r.URL.Path
-	if path == "/v1/systemone" {
+	if path == "/v1/systemone" || strings.HasPrefix(path, "/v1/systemone/") {
 		return fmtSystemOne
 	}
 	if path == "/v1/messages" || strings.HasPrefix(path, "/v1/messages/") {
@@ -2715,6 +2757,10 @@ func validRefererFor(raw string, r *http.Request) bool {
 }
 
 func sameOriginRequest(r *http.Request) bool {
+	ref := strings.TrimSpace(r.Header.Get("Referer"))
+	if ref != "" && !validRefererFor(ref, r) {
+		return false
+	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	site := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
 	if origin != "" {
@@ -2729,8 +2775,8 @@ func sameOriginRequest(r *http.Request) bool {
 	if site != "" {
 		return site == "same-origin"
 	}
-	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
-		return validRefererFor(ref, r)
+	if ref != "" {
+		return true
 	}
 	// Non-browser clients (Basic/router-key) may omit Origin metadata; cookie
 	// authenticated browser mutations must carry a positive same-origin signal.
@@ -2740,7 +2786,7 @@ func sameOriginRequest(r *http.Request) bool {
 func validJSONContentType(r *http.Request) bool {
 	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
 	if ct == "" {
-		return r.ContentLength == 0
+		return false
 	}
 	if i := strings.IndexByte(ct, ';'); i >= 0 {
 		ct = ct[:i]
@@ -2791,6 +2837,42 @@ func (s *Server) hostAllowed(r *http.Request) bool {
 	return hostname == bind || hostname == "localhost"
 }
 
+// connLimiter closes accepted connections beyond a fixed cap so slow-header
+// floods cannot exhaust file descriptors; idle connections are also closed by
+// the HTTP server's IdleTimeout.
+type connLimiter struct {
+	mu    sync.Mutex
+	limit int
+	open  map[net.Conn]struct{}
+}
+
+func (l *connLimiter) state(c net.Conn, st http.ConnState) {
+	switch st {
+	case http.StateNew:
+		l.mu.Lock()
+		if l.open == nil {
+			l.open = map[net.Conn]struct{}{}
+		}
+		if len(l.open) >= l.limit {
+			l.mu.Unlock()
+			_ = c.Close()
+			return
+		}
+		l.open[c] = struct{}{}
+		l.mu.Unlock()
+	case http.StateClosed, http.StateHijacked:
+		l.mu.Lock()
+		delete(l.open, c)
+		l.mu.Unlock()
+	}
+}
+
+func (l *connLimiter) count() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.open)
+}
+
 func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	fmtErr := errorFormatForRequest(r)
@@ -2815,7 +2897,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	if r.TLS != nil {
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 	}
-	for _, name := range []string{"Origin", "Sec-Fetch-Site", "Content-Type", "Authorization", "X-Api-Key"} {
+	for _, name := range []string{"Origin", "Sec-Fetch-Site", "Referer", "Content-Type", "Authorization", "X-Api-Key"} {
 		if len(r.Header.Values(name)) > 1 {
 			writeFmtErr(w, fmtErr, 400, "duplicate "+name+" header", "invalid_request")
 			return
@@ -2865,7 +2947,12 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		http.Redirect(w, r, "/favicon.svg", http.StatusMovedPermanently)
-	case (path == "/license" || path == "/third-party-notices") && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+	case path == "/license" || path == "/third-party-notices":
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			writeFmtErr(w, fmtErr, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
+			return
+		}
 		body := licenseFile
 		if path == "/third-party-notices" {
 			body = thirdPartyNotices
@@ -2877,8 +2964,9 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			_, _ = w.Write(body)
 		}
-	case path == "/" && r.Method == http.MethodGet:
+	case path == "/" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
 		if s.uiPrincipal(r) == nil {
+			w.Header().Set("Cache-Control", "no-store")
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
 			return
 		}
@@ -3040,9 +3128,11 @@ func main() {
 	if https {
 		scheme = "https"
 	}
+	conns := &connLimiter{limit: maxConns}
 	httpSrv := &http.Server{
 		Addr:              net.JoinHostPort(strings.Trim(cfg.Host, "[]"), cfg.Port),
 		Handler:           http.HandlerFunc(srv.route),
+		ConnState:         conns.state,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
 		IdleTimeout:       120 * time.Second,

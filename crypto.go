@@ -452,8 +452,23 @@ func verifyAccountPassword(a *Account, password string) bool {
 		hash := hex.EncodeToString(pbkdf2SHA256([]byte(password), salt, a.Iterations, 32))
 		return subtle.ConstantTimeCompare([]byte(hash), []byte(a.PassHash)) == 1
 	case "", accountKDFLegacy:
+		if a.Iterations < passwordIterations {
+			return false
+		}
 		return verifyPassword(a.PassHash, salt, a.Iterations, password)
 	default:
 		return false
 	}
+}
+
+var (
+	dummyLegacySalt = []byte("model-router-dummy-legacy-salt")
+	dummyLegacyHash = hashPassword("model-router-dummy-password", dummyLegacySalt, passwordIterations)
+)
+
+// padLegacyHash executes the legacy salted-SHA-256 work so PBKDF2 and legacy
+// accounts plus unknown usernames all pay one PBKDF2 plus one legacy derivation.
+func padLegacyHash(password string) {
+	got := hashPassword(password, dummyLegacySalt, passwordIterations)
+	_ = subtle.ConstantTimeCompare([]byte(got), []byte(dummyLegacyHash))
 }

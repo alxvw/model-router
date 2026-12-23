@@ -265,8 +265,10 @@ Everything is embedded in the binary — `ui.html`, `login.html`, `favicon.svg`,
   config clears its sessions. Legacy `viewer` accounts are disabled instead of
   upgraded. Successful logins upgrade legacy password hashes to PBKDF2.
 - Account passwords use PBKDF2-HMAC-SHA256 (210k iterations) for new/reset
-  accounts; legacy salted iterated SHA-256 (100k) accounts still verify and are
-  rehashed on successful login. Never stored or returned in plaintext.
+  accounts; legacy salted iterated SHA-256 (100k) accounts still verify (with
+  a minimum 100k-iteration bound and extra derivation work so unknown, legacy
+  and PBKDF2 accounts take similar login time) and are rehashed on successful
+  login. Never stored or returned in plaintext.
 - UI always requires login; cookies are `HttpOnly`, `SameSite=Strict`, and
   `Secure` under built-in HTTPS. HTML routes trust only the
   session cookie; API/MCP clients may use HTTP Basic. Mutating requests require
@@ -274,28 +276,42 @@ Everything is embedded in the binary — `ui.html`, `login.html`, `favicon.svg`,
   authenticated browser writes must provide one), no duplicate security
   headers, and JSON `Content-Type` for API/MCP/v1; Host must match
   `ALLOWED_HOSTS`/bind address. Login/Basic checks use uniform sliding failure
-  windows, bounded login forms, capped lockouts with `Retry-After`, and dummy
-  PBKDF2 hashes for unknown users. Invalid `/v1` router keys are rate-limited
-  per IP only after validation fails, so valid keys from the same IP still work.
-  `/login` and static/health routes bypass the global handler semaphore, and
-  `/login` has a per-IP concurrent-read cap.
+  windows (per-IP aggregate 40 and per-submitted-(IP,username) 8, applied
+  identically whether or not the account exists), bounded login forms, capped
+  lockouts with `Retry-After` (a burst of concurrent failures opens only one
+  block step), and dummy PBKDF2/legacy derivations for unknown users. Invalid
+  `/v1` router keys are rate-limited per IP only after validation fails, so
+  valid keys from the same IP still work; a successful login clears only that
+  username's failure bucket, leaving the shared IP counter to decay.
+  `/login` and static/health routes bypass the global handler semaphore,
+  `/login` has a per-IP concurrent-read cap, and the listener closes
+  connections beyond a fixed cap. Unsafe API/MCP/v1 requests always require
+  JSON `Content-Type` (including empty bodies); duplicate or invalid `Referer`
+  headers are rejected alongside duplicate `Origin`/etc.
 - Security headers: hash-based CSP for inline scripts/styles (no
   `script-src`/`style-src` `'unsafe-inline'`), COOP/CORP same-origin,
   `frame-ancestors 'none'`, `X-Frame-Options: DENY`,
   `nosniff`, `Referrer-Policy`, `Permissions-Policy`, `Cache-Control: no-store`
-  on JSON, plus HSTS when built-in HTTPS is active. Streaming responses use
+  on JSON and login redirects, plus HSTS when built-in HTTPS is active.
+  `/license` and `/third-party-notices` are GET/HEAD only (405 + `Allow`
+  otherwise), `HEAD /login` works like GET, and `/v1/systemone/*` errors keep
+  the SystemOne shape. Streaming responses use
   bounded upstream idle timeouts and per-write response deadlines; downstream
   client disconnects/write timeouts are not counted as provider failures.
 - `/v1` fails closed while no router keys exist; `ALLOW_OPEN_V1=1` is an
   explicit local-only opt-in. Request limits are reserved at auth time.
 - Upstream requests reject credentials/query/fragment in base URLs, block
-  loopback/private/link-local destinations and metadata IPs by default
-  (`ALLOW_PRIVATE_UPSTREAMS=1` to opt in), limit redirects to the same host and
-  scheme, and set dial/TLS/header timeouts.
+  loopback/private/link-local destinations, metadata IPs, CGNAT/benchmarking/
+  documentation ranges and IPv6 transition prefixes (NAT64, 6to4, Teredo,
+  deprecated site-local/compatible) by default (`ALLOW_PRIVATE_UPSTREAMS=1` to
+  opt in), limit redirects to the same host and scheme, and set
+  dial/TLS/header timeouts.
 - Configuration backups are encrypted with a PBKDF2-HMAC-SHA256 key and
   AES-256-GCM (12+ character password); they include configuration, statistics,
   and request-history metadata (never prompts/responses), exclude sessions, and
   re-encrypt provider secrets with the destination master key on import.
+  Legacy v1 backups still decrypt with their SHA-256 KDF (minimum 100k
+  iterations); re-export after import to upgrade.
 - Usage events store metadata only — never prompts or responses.
 - The server binds `127.0.0.1` by default. For public access put it behind a
   TLS reverse proxy with `ALLOWED_HOSTS=router.example.com` (or set
@@ -439,8 +455,11 @@ make              # native; cross-compile: amd64 / armv7 / arm64
   read timeout. The fronting proxy must also reject ambiguous HTTP framing
   (Content-Length plus Transfer-Encoding, bare-LF request lines, obsolete
   header folding, absolute-form targets) and duplicate security headers; the
-  Go server rejects duplicate `Origin`, `Sec-Fetch-Site`, `Content-Type` and
-  `Authorization` headers at the handler boundary. Prefer built-in HTTPS
+  Go server rejects duplicate `Origin`, `Sec-Fetch-Site`, `Referer`,
+  `Content-Type`, `Authorization` and `x-api-key` headers at the handler
+  boundary and requires JSON `Content-Type` for all unsafe API/MCP/v1 requests
+  including empty bodies; the connection cap and slow-header/idle timeouts
+  bound unauthenticated connections. Prefer built-in HTTPS
   (`TLS_CERT`/`TLS_KEY` plus `HOST=0.0.0.0`) when possible: behind a
   TLS-terminating proxy the app cannot see TLS, so set HSTS at the proxy and
   rewrite `Set-Cookie` to add `Secure`. Do not expose plain HTTP directly to
@@ -482,7 +501,13 @@ gzip-compressed compact v2 JSON with a shared string table and positional rows
 and the file is not hand-editable while running); an unclean shutdown can lose
 up to `FLUSH_INTERVAL` (default 15m) of runtime history/counters/health state;
 existing legacy accounts keep their old SHA-256 hash until a password reset;
-duplicate provider secrets (same provider + key) are rejected.
+duplicate provider secrets (same provider + key) are rejected. Router-key
+request limits are reserved atomically, while token limits are checked against
+committed usage at authentication and charged on completion, so concurrent
+in-flight requests can overshoot a token limit by their own usage. The
+per-IP (40-failure) auth bucket can temporarily block all logins from a shared
+IP/NAT for 30s (escalating up to 15m) as an anti-username-rotation measure;
+per-username failures (8) do not block other accounts.
 
 ## License
 

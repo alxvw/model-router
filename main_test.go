@@ -87,7 +87,7 @@ func doReq(t *testing.T, method, url, body string, headers map[string]string, ba
 	if err != nil {
 		t.Fatalf("new request: %v", err)
 	}
-	if body != "" {
+	if body != "" || isUnsafeMethod(method) {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	for k, v := range headers {
@@ -6207,6 +6207,63 @@ func TestRouteErrorShapesAndStaticMethods(t *testing.T) {
 	if code != 200 || hdr.Get("Content-Length") == "" {
 		t.Fatalf("HEAD /license = %d Content-Length=%q", code, hdr.Get("Content-Length"))
 	}
+	code, hdr, _ = doReq(t, http.MethodGet, ts.URL+"/license", "", nil, "", "")
+	if code != 200 {
+		t.Fatalf("GET /license = %d", code)
+	}
+	if code, hdr, _ := doReq(t, http.MethodPost, ts.URL+"/license", "", nil, "", ""); code != 405 || hdr.Get("Allow") != "GET, HEAD" {
+		t.Fatalf("POST /license = %d Allow=%q", code, hdr.Get("Allow"))
+	}
+	if code, _, _ := doReq(t, http.MethodHead, ts.URL+"/login", "", nil, "", ""); code != 200 {
+		t.Fatalf("HEAD /login = %d", code)
+	}
+	if code, hdr, _ := doReq(t, http.MethodOptions, ts.URL+"/login", "", nil, "", ""); code != 405 || hdr.Get("Allow") == "" {
+		t.Fatalf("OPTIONS /login = %d Allow=%q", code, hdr.Get("Allow"))
+	}
+	_, _, tsNoAuth := newApp(t, "pw-cache")
+	noRedir := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	rootReq, _ := http.NewRequest(http.MethodGet, tsNoAuth.URL+"/", nil)
+	rootResp, err := noRedir.Do(rootReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootResp.Body.Close()
+	if rootResp.StatusCode != 303 || rootResp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("unauth / = %d Cache-Control=%q", rootResp.StatusCode, rootResp.Header.Get("Cache-Control"))
+	}
+	// Unknown /v1 paths keep the endpoint family's error shape.
+	if code, _, body := doReq(t, http.MethodGet, ts.URL+"/v1/systemone/unknown", "", nil, "", ""); code != 404 || !strings.Contains(body, `"code":404`) {
+		t.Fatalf("/v1/systemone/unknown = %d %q", code, body)
+	}
+	if code, _, body := doReq(t, http.MethodGet, ts.URL+"/v1/messages/unknown", "", map[string]string{"anthropic-version": "2023-06-01"}, "", ""); code != 404 || !strings.Contains(body, `"type":"error"`) {
+		t.Fatalf("/v1/messages/unknown = %d %q", code, body)
+	}
+	// Empty unsafe API requests still require JSON Content-Type.
+	noCT, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/stats/reset", nil)
+	respNoCT, err := http.DefaultClient.Do(noCT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respNoCT.Body.Close()
+	if respNoCT.StatusCode != 415 {
+		t.Fatalf("empty no-CT API POST = %d, want 415", respNoCT.StatusCode)
+	}
+	// Invalid/duplicate Referer headers are rejected.
+	if code, _, _ := doReq(t, http.MethodPost, ts.URL+"/api/stats/reset", `{}`, map[string]string{"Origin": ts.URL, "Referer": "http://evil.test/x"}, "", ""); code != 403 {
+		t.Fatalf("bad Referer = %d, want 403", code)
+	}
+	dupRef, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/stats/reset", strings.NewReader(`{}`))
+	dupRef.Header.Set("Content-Type", "application/json")
+	dupRef.Header.Add("Referer", ts.URL+"/")
+	dupRef.Header.Add("Referer", ts.URL+"/")
+	respDupRef, err := http.DefaultClient.Do(dupRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respDupRef.Body.Close()
+	if respDupRef.StatusCode != 400 {
+		t.Fatalf("duplicate Referer = %d, want 400", respDupRef.StatusCode)
+	}
 	// Exempt endpoints stay available even when the global handler semaphore is full.
 	for i := 0; i < cap(srv.reqSem); i++ {
 		srv.reqSem <- struct{}{}
@@ -6254,7 +6311,8 @@ func TestRouteErrorShapesAndStaticMethods(t *testing.T) {
 		t.Fatalf("valid key blocked by invalid-key throttle = %d %q", code, body)
 	}
 
-	// Existing and unknown usernames behave identically after failures (no oracle).
+	// Existing and unknown usernames get identical per-username buckets (no
+	// oracle), and failures on other usernames do not lock stored accounts.
 	store3, _, _ := tempStore(t)
 	if _, err := store3.AddAccount("realuser", "real-pass-1", "operator"); err != nil {
 		t.Fatal(err)
@@ -6263,17 +6321,98 @@ func TestRouteErrorShapesAndStaticMethods(t *testing.T) {
 	ts3 := httptest.NewServer(http.HandlerFunc(srv3.route))
 	defer ts3.Close()
 	for i := 0; i < authUserLimit; i++ {
-		doReq(t, http.MethodGet, ts3.URL+"/api/me", "", nil, "realuser", "wrong")
+		if code, _, _ := doReq(t, http.MethodGet, ts3.URL+"/api/me", "", nil, "ghost-a", "wrong"); code != 401 {
+			t.Fatalf("ghost-a failure %d = %d", i+1, code)
+		}
 	}
-	codeKnown, _, _ := doReq(t, http.MethodGet, ts3.URL+"/api/me", "", nil, "realuser", "real-pass-1")
-	codeUnknown, _, _ := doReq(t, http.MethodGet, ts3.URL+"/api/me", "", nil, "unknown-user", "pw-admin")
-	if codeKnown != 429 || codeUnknown != 429 {
-		t.Fatalf("account oracle: known=%d unknown=%d", codeKnown, codeUnknown)
+	if code, _, _ := doReq(t, http.MethodGet, ts3.URL+"/api/me", "", nil, "realuser", "real-pass-1"); code != 200 {
+		t.Fatalf("stored account locked by other username failures = %d", code)
+	}
+	for _, u := range []string{"realuser", "ghost-b"} {
+		for i := 0; i < authUserLimit; i++ {
+			if code, _, _ := doReq(t, http.MethodGet, ts3.URL+"/api/me", "", nil, u, "wrong"); code != 401 {
+				t.Fatalf("%s failure %d = %d", u, i+1, code)
+			}
+		}
+	}
+	codeKnown, hdrKnown, _ := doReq(t, http.MethodGet, ts3.URL+"/api/me", "", nil, "realuser", "real-pass-1")
+	codeUnknown, hdrUnknown, _ := doReq(t, http.MethodGet, ts3.URL+"/api/me", "", nil, "ghost-b", "pw-admin")
+	if codeKnown != 429 || codeUnknown != 429 || hdrKnown.Get("Retry-After") == "" || hdrUnknown.Get("Retry-After") == "" {
+		t.Fatalf("account oracle: known=%d/%q unknown=%d/%q", codeKnown, hdrKnown.Get("Retry-After"), codeUnknown, hdrUnknown.Get("Retry-After"))
 	}
 	if store == nil {
 		t.Fatal("store unused")
 	}
 }
+
+func TestAuthFailureBurstAndClearSemantics(t *testing.T) {
+	now := time.Now()
+	f := &authFailure{}
+	for i := 0; i < 100; i++ {
+		f.record(now, authUserLimit)
+	}
+	if f.blocks != 1 || f.blockedUntil.Sub(now) != 30*time.Second {
+		t.Fatalf("burst escalated: blocks=%d until=%v", f.blocks, f.blockedUntil.Sub(now))
+	}
+
+	store, _, _ := tempStore(t)
+	srv := NewServer(Config{Host: "127.0.0.1", Port: "8471", AdminPassword: "pw", ProbeTimeout: time.Second, UpstreamTimeout: time.Second}, store)
+	req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	req.RemoteAddr = "203.0.113.9:1234"
+	for i := 0; i < authIPLimit-1; i++ {
+		srv.noteAuthFailure(req, "x")
+	}
+	srv.clearAuthFailures(req, "x")
+	srv.noteAuthFailure(req, "y")
+	if allowed, _ := srv.authAllowed(req, "z"); allowed {
+		t.Fatal("successful username clear reset shared IP failure budget")
+	}
+}
+
+func TestBlockedPublicIPIPv6AndConnLimiter(t *testing.T) {
+	for _, raw := range []string{"64:ff9b::a00:1", "2002:c000:0201::1", "2001::1", "2001:db8::1", "fec0::1", "::192.0.2.1"} {
+		if !blockedPublicIP(net.ParseIP(raw)) {
+			t.Fatalf("SSRF transition prefix allowed: %s", raw)
+		}
+	}
+	if blockedPublicIP(net.ParseIP("2606:4700:4700::1111")) {
+		t.Fatal("public IPv6 address blocked")
+	}
+	l := &connLimiter{limit: 2}
+	a, b, c := &fakeConn{}, &fakeConn{}, &fakeConn{}
+	l.state(a, http.StateNew)
+	l.state(b, http.StateNew)
+	l.state(c, http.StateNew)
+	if l.count() != 2 || !c.closed || a.closed || b.closed {
+		t.Fatalf("conn cap: count=%d a=%v b=%v c=%v", l.count(), a.closed, b.closed, c.closed)
+	}
+	l.state(a, http.StateClosed)
+	d := &fakeConn{}
+	l.state(d, http.StateNew)
+	if l.count() != 2 || d.closed {
+		t.Fatalf("conn slot not reused: count=%d d.closed=%v", l.count(), d.closed)
+	}
+}
+
+type fakeConn struct{ closed bool }
+
+func (c *fakeConn) Read([]byte) (int, error)    { return 0, io.EOF }
+func (c *fakeConn) Write(b []byte) (int, error) { return len(b), nil }
+func (c *fakeConn) Close() error                { c.closed = true; return nil }
+func (c *fakeConn) LocalAddr() net.Addr         { return fakeAddr("local") }
+func (c *fakeConn) RemoteAddr() net.Addr        { return fakeAddr("remote") }
+func (c *fakeConn) SetDeadline(time.Time) error { return nil }
+func (c *fakeConn) SetReadDeadline(time.Time) error {
+	return nil
+}
+func (c *fakeConn) SetWriteDeadline(time.Time) error {
+	return nil
+}
+
+type fakeAddr string
+
+func (a fakeAddr) Network() string { return "tcp" }
+func (a fakeAddr) String() string  { return string(a) }
 
 func TestClientStreamErrorAndLegacyBootstrapPurge(t *testing.T) {
 	c := newStreamCapture(&failingResponseWriter{}, nil, 1)
