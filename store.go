@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"crypto/rand"
 	"crypto/subtle"
@@ -424,15 +425,15 @@ type configBackupData struct {
 // under the backup password; sessions are excluded). Callers must encrypt it
 // before returning it to a client.
 func (s *Store) ExportConfig() ([]byte, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
 	out := configBackupData{Format: configBackupFormat, Version: configBackupVersion, ExportedAt: time.Now().Unix()}
+	s.mu.RLock()
 	for _, cp := range s.data.CustomProviders {
 		if cp != nil {
 			c := *cp
 			out.CustomProviders = append(out.CustomProviders, &c)
 		}
 	}
+	var secretsEnc []string
 	for _, k := range s.data.Upstream {
 		if k == nil {
 			continue
@@ -460,15 +461,8 @@ func (s *Store) ExportConfig() ([]byte, error) {
 				cp.ModelBench[raw] = br
 			}
 		}
-		secret := ""
-		if k.SecretEnc != "" {
-			plain, err := decryptSecret(s.masterKey, k.SecretEnc)
-			if err != nil {
-				return nil, fmt.Errorf("decrypt provider key %s: %w", k.ID, err)
-			}
-			secret = plain
-		}
-		out.UpstreamKeys = append(out.UpstreamKeys, backupUpstream{UpstreamKey: &cp, Secret: secret})
+		out.UpstreamKeys = append(out.UpstreamKeys, backupUpstream{UpstreamKey: &cp})
+		secretsEnc = append(secretsEnc, k.SecretEnc)
 	}
 	for _, rk := range s.data.Routers {
 		if rk != nil {
@@ -494,6 +488,17 @@ func (s *Store) ExportConfig() ([]byte, error) {
 		}
 		cp := *ev
 		out.Events = append(out.Events, &cp)
+	}
+	s.mu.RUnlock()
+	for i, enc := range secretsEnc {
+		if enc == "" {
+			continue
+		}
+		plain, err := decryptSecret(s.masterKey, enc)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt provider key %s: %w", out.UpstreamKeys[i].ID, err)
+		}
+		out.UpstreamKeys[i].Secret = plain
 	}
 	return json.Marshal(out)
 }
@@ -527,7 +532,7 @@ func (s *Store) ImportConfig(data []byte) error {
 		if !validBaseURL(base) {
 			return fmt.Errorf("custom provider %q has an invalid base URL", id)
 		}
-		label := strings.TrimSpace(in.Label)
+		label := truncate(strings.TrimSpace(in.Label), 120)
 		if label == "" {
 			label = id
 		}
@@ -557,22 +562,30 @@ func (s *Store) ImportConfig(data []byte) error {
 		if cp.Label == "" {
 			cp.Label = cp.Provider
 		}
-		if cp.TokenLimit < 0 || cp.RequestLimit < 0 {
-			return fmt.Errorf("provider key %q has a negative limit", cp.ID)
+		cp.Label = truncate(cp.Label, 120)
+		if cp.TokenLimit < 0 || cp.RequestLimit < 0 || cp.TokensUsed < 0 || cp.RequestsUsed < 0 || cp.Failures < 0 || cp.Successes < 0 {
+			return fmt.Errorf("provider key %q has negative limits or counters", cp.ID)
 		}
 		if cp.Status == "" {
 			cp.Status = "unknown"
 		}
+		cp.Status = truncate(cp.Status, 32)
 		enc, err := encryptSecret(s.masterKey, bu.Secret)
 		if err != nil {
 			return err
 		}
 		cp.SecretEnc, cp.SecretLegacy, cp.Last4 = enc, "", last4(bu.Secret)
+		cp.LastError = truncate(redactSecrets(cp.LastError, bu.Secret), 200)
+		for raw, chk := range cp.ModelChecks {
+			chk.Error = truncate(redactSecrets(chk.Error, bu.Secret), 200)
+			cp.ModelChecks[raw] = chk
+		}
 		upstreams = append(upstreams, &cp)
 		upstreamSeen[cp.ID] = true
 	}
 	routers := make([]*RouterKey, 0, len(cb.RouterKeys))
-	routerSeen := map[string]bool{}
+	routerIDs := map[string]bool{}
+	routerHashes := map[string]bool{}
 	for _, in := range cb.RouterKeys {
 		if in == nil {
 			continue
@@ -580,17 +593,20 @@ func (s *Store) ImportConfig(data []byte) error {
 		cp := *in
 		cp.ID = strings.TrimSpace(cp.ID)
 		cp.KeyHash = strings.TrimSpace(cp.KeyHash)
-		if cp.ID == "" || cp.KeyHash == "" || routerSeen[cp.ID] {
-			return fmt.Errorf("invalid or duplicate router key id %q", cp.ID)
+		hashBytes, hashErr := hex.DecodeString(cp.KeyHash)
+		if cp.ID == "" || hashErr != nil || len(hashBytes) != 32 || routerIDs[cp.ID] || routerHashes[cp.KeyHash] {
+			return fmt.Errorf("invalid or duplicate router key %q", cp.ID)
 		}
+		cp.Label = truncate(strings.TrimSpace(cp.Label), 120)
 		if cp.Label == "" {
 			cp.Label = "router key"
 		}
-		if cp.TokenLimit < 0 || cp.RequestLimit < 0 {
-			return fmt.Errorf("router key %q has a negative limit", cp.ID)
+		if cp.TokenLimit < 0 || cp.RequestLimit < 0 || cp.ExpiresAt < 0 || cp.TokensUsed < 0 || cp.RequestsUsed < 0 {
+			return fmt.Errorf("router key %q has negative limits, expiry or counters", cp.ID)
 		}
 		routers = append(routers, &cp)
-		routerSeen[cp.ID] = true
+		routerIDs[cp.ID] = true
+		routerHashes[cp.KeyHash] = true
 	}
 	accounts := make([]*Account, 0, len(cb.Accounts))
 	accountIDs, usernames := map[string]bool{}, map[string]bool{}
@@ -601,7 +617,7 @@ func (s *Store) ImportConfig(data []byte) error {
 		cp := *in
 		cp.ID = strings.TrimSpace(cp.ID)
 		cp.Username = strings.TrimSpace(cp.Username)
-		if cp.ID == "" || cp.Username == "" || strings.ContainsAny(cp.Username, " \t") {
+		if cp.ID == "" || cp.Username == "" || len(cp.Username) > 128 || strings.ContainsAny(cp.Username, " \t\r\n") {
 			return fmt.Errorf("invalid account %q", cp.Username)
 		}
 		if accountIDs[cp.ID] || usernames[strings.ToLower(cp.Username)] {
@@ -616,13 +632,8 @@ func (s *Store) ImportConfig(data []byte) error {
 		}
 		switch cp.KDF {
 		case "":
-			if cp.Iterations > 200000 {
-				return fmt.Errorf("account %q has invalid password metadata", cp.Username)
-			}
+			// legacy salted iterated SHA-256 (bounded by accountIterationsMax above)
 		case accountKDFLegacy:
-			if cp.Iterations > 200000 {
-				return fmt.Errorf("account %q has invalid password metadata", cp.Username)
-			}
 		case accountKDFPBKDF2:
 			if cp.Iterations < 100000 {
 				return fmt.Errorf("account %q has invalid password metadata", cp.Username)
@@ -658,6 +669,9 @@ func (s *Store) ImportConfig(data []byte) error {
 				continue
 			}
 			cp := *ev
+			if cp.PromptTokens < 0 || cp.CompTokens < 0 || cp.TotalTokens < 0 || cp.LatencyMS < 0 || cp.TS < 0 {
+				return errors.New("configuration backup contains invalid event counters")
+			}
 			cp.Model = truncate(cp.Model, 256)
 			cp.ActualModel = truncate(cp.ActualModel, 256)
 			cp.Provider = truncate(cp.Provider, 128)
@@ -1003,7 +1017,7 @@ func (d *storeV2Decoder) str(v any) (string, error) {
 		return "", errors.New("invalid string reference")
 	}
 	i, err := n.Int64()
-	if err != nil || i < 0 || int(i) >= len(d.strs) {
+	if err != nil || i < 0 || i >= int64(len(d.strs)) {
 		return "", errors.New("string reference out of range")
 	}
 	return d.strs[i], nil
@@ -1067,6 +1081,9 @@ func decodeStoreV2(v2 *storeFileV2) (storeFile, error) {
 		return storeFile{}, fmt.Errorf("%s: %w", what, err)
 	}
 	for _, row := range v2.U {
+		if len(row) < 24 {
+			return rowErr("upstream row", errors.New("invalid row length"))
+		}
 		id, err := d.str(rowCell(row, 0))
 		if err != nil {
 			return rowErr("upstream id", err)
@@ -1132,7 +1149,7 @@ func decodeStoreV2(v2 *storeFileV2) (storeFile, error) {
 		if mr, ok := rowCell(row, 23).([]any); ok {
 			for _, rv := range mr {
 				mrow, ok := rv.([]any)
-				if !ok {
+				if !ok || len(mrow) < 9 {
 					return rowErr("model row", errors.New("invalid model row"))
 				}
 				raw, err := d.str(rowCell(mrow, 0))
@@ -1194,9 +1211,17 @@ func decodeStoreV2(v2 *storeFileV2) (storeFile, error) {
 				}
 			}
 		}
+		if cell, present := rowCell(row, 23), len(row) > 23 && row[23] != nil; present && cell != nil {
+			if _, ok := cell.([]any); !ok {
+				return rowErr("models cell", errors.New("invalid model list"))
+			}
+		}
 		sf.Upstream = append(sf.Upstream, u)
 	}
 	for _, row := range v2.R {
+		if len(row) < 11 {
+			return rowErr("router row", errors.New("invalid row length"))
+		}
 		id, err := d.str(rowCell(row, 0))
 		if err != nil {
 			return rowErr("router id", err)
@@ -1231,6 +1256,9 @@ func decodeStoreV2(v2 *storeFileV2) (storeFile, error) {
 		})
 	}
 	for _, row := range v2.E {
+		if len(row) < 11 {
+			return rowErr("event row", errors.New("invalid row length"))
+		}
 		ts, err := v2Int(rowCell(row, 0))
 		if err != nil {
 			return rowErr("event ts", err)
@@ -1282,6 +1310,9 @@ func decodeStoreV2(v2 *storeFileV2) (storeFile, error) {
 		})
 	}
 	for _, row := range v2.C {
+		if len(row) < 4 {
+			return rowErr("provider row", errors.New("invalid row length"))
+		}
 		id, err := d.str(rowCell(row, 0))
 		if err != nil {
 			return rowErr("provider id", err)
@@ -1301,6 +1332,9 @@ func decodeStoreV2(v2 *storeFileV2) (storeFile, error) {
 		sf.CustomProviders = append(sf.CustomProviders, &CustomProvider{ID: id, Label: label, BaseURL: url, SystemOne: so})
 	}
 	for _, row := range v2.A {
+		if len(row) < 9 {
+			return rowErr("account row", errors.New("invalid row length"))
+		}
 		id, err := d.str(rowCell(row, 0))
 		if err != nil {
 			return rowErr("account id", err)
@@ -1340,6 +1374,9 @@ func decodeStoreV2(v2 *storeFileV2) (storeFile, error) {
 		sf.Accounts = append(sf.Accounts, &Account{ID: id, Username: username, Role: role, Salt: salt, PassHash: passHash, Iterations: int(iterations), KDF: kdf, Enabled: enabled, CreatedAt: created})
 	}
 	for _, row := range v2.SS {
+		if len(row) < 8 {
+			return rowErr("session row", errors.New("invalid row length"))
+		}
 		tokenHash, err := d.str(rowCell(row, 0))
 		if err != nil {
 			return rowErr("session token", err)
@@ -1377,7 +1414,7 @@ func decodeStoreV2(v2 *storeFileV2) (storeFile, error) {
 	if len(v2.H) > 0 {
 		sf.HiddenModels = make(map[string]bool, len(v2.H))
 		for _, ref := range v2.H {
-			if int(ref) >= len(d.strs) {
+			if uint64(ref) >= uint64(len(d.strs)) {
 				return rowErr("hidden model", errors.New("string reference out of range"))
 			}
 			if name := d.strs[ref]; name != "" {
@@ -1457,9 +1494,28 @@ func LoadStore(path string, masterKey []byte) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	changed := dropNilPointers(&data.Upstream)
+	if dropNilPointers(&data.Routers) {
+		changed = true
+	}
+	if dropNilPointers(&data.Accounts) {
+		changed = true
+	}
+	if dropNilPointers(&data.Events) {
+		changed = true
+	}
+	if dropNilPointers(&data.Sessions) {
+		changed = true
+	}
+	if dropNilPointers(&data.CustomProviders) {
+		changed = true
+	}
+	if changed {
+		legacy = true
+	}
 	s.data = data
 	if legacy {
-		s.dirty = true // migrate plain JSON to compact gzip format on next flush
+		s.dirty = true // repair/drop null entries and migrate plain JSON on next flush
 	}
 	// Migrate any legacy plaintext secrets to ciphertext, then drop them.
 	for _, k := range s.data.Upstream {
@@ -1474,9 +1530,11 @@ func LoadStore(path string, masterKey []byte) (*Store, error) {
 		}
 		if k.Label == "" {
 			k.Label = k.Provider
+			s.dirty = true
 		}
 		if k.Status == "" {
 			k.Status = "unknown"
+			s.dirty = true
 		}
 	}
 	// The viewer role was removed: legacy accounts with role "viewer" or any
@@ -1505,6 +1563,17 @@ func LoadStore(path string, masterKey []byte) (*Store, error) {
 		if want := last4(plain); k.Last4 != want {
 			k.Last4 = want // clear old full-short-secret masks on load
 			s.dirty = true
+		}
+		if nr := redactSecrets(k.LastError, plain); nr != k.LastError {
+			k.LastError = nr
+			s.dirty = true
+		}
+		for raw, chk := range k.ModelChecks {
+			if nr := redactSecrets(chk.Error, plain); nr != chk.Error {
+				chk.Error = nr
+				k.ModelChecks[raw] = chk
+				s.dirty = true
+			}
 		}
 	}
 	now := time.Now().Unix()
@@ -1615,17 +1684,27 @@ func (s *Store) trimEventsLocked() {
 	if len(s.eventSizes) != len(s.data.Events) {
 		s.initEventSizesLocked()
 	}
+	n := len(s.data.Events)
 	drop := 0
-	for s.eventBytes > maxEventBytes && drop < len(s.data.Events) {
+	for s.eventBytes > maxEventBytes && drop < n {
 		s.eventBytes -= s.eventSizes[drop]
 		s.data.Events[drop] = nil
 		drop++
 	}
-	if drop > 0 {
+	if drop == 0 {
+		return
+	}
+	if drop == n {
+		s.data.Events = nil
+		s.eventSizes = nil
+	} else if drop*2 >= n {
+		s.data.Events = append([]*Event(nil), s.data.Events[drop:]...)
+		s.eventSizes = append([]int(nil), s.eventSizes[drop:]...)
+	} else {
 		s.data.Events = s.data.Events[drop:]
 		s.eventSizes = s.eventSizes[drop:]
-		s.dirty = true
 	}
+	s.dirty = true
 }
 
 // Flush writes data.json atomically (tmp + rename, 0600). The dirty flag is
@@ -1812,6 +1891,7 @@ type UpstreamSnap struct {
 	LatencyMS     int64
 	LastChecked   int64
 	CooldownUntil int64
+	DownSince     int64
 	Models        []string // probed raw model ids (copied: safe outside the lock)
 }
 
@@ -1826,7 +1906,7 @@ func (s *Store) snapLocked(k *UpstreamKey) UpstreamSnap {
 		TokenLimit: k.TokenLimit, RequestLimit: k.RequestLimit,
 		TokensUsed: k.TokensUsed, RequestsUsed: k.RequestsUsed,
 		Status: k.Status, Failures: k.Failures, LatencyMS: k.LatencyMS,
-		LastChecked: k.LastChecked, CooldownUntil: k.CooldownUntil,
+		LastChecked: k.LastChecked, CooldownUntil: k.CooldownUntil, DownSince: k.DownSince,
 		Models: models,
 	}
 }
@@ -1938,7 +2018,7 @@ func (s *Store) DeleteUpstream(id string) bool {
 // are untouched).
 func (s *Store) RenameUpstream(id, label string) bool {
 	label = strings.TrimSpace(label)
-	if label == "" {
+	if label == "" || len(label) > 120 {
 		return false
 	}
 	s.mu.Lock()
@@ -2111,11 +2191,17 @@ func validRole(role string) bool {
 
 func (s *Store) AddAccount(username, password, role string) (*Account, error) {
 	username = strings.TrimSpace(username)
-	if username == "" || strings.ContainsAny(username, " \t") {
+	if username == "" || strings.ContainsAny(username, " \t\r\n") {
 		return nil, errors.New("username is required (no spaces)")
+	}
+	if len(username) > 128 {
+		return nil, errors.New("username must be at most 128 characters")
 	}
 	if len(password) < 8 {
 		return nil, errors.New("password must be at least 8 characters")
+	}
+	if len(password) > 1024 {
+		return nil, errors.New("password must be at most 1024 characters")
 	}
 	if role == "" {
 		role = "operator"
@@ -2180,15 +2266,20 @@ func (s *Store) HasAccount(id string) bool {
 
 // ---------- Browser sessions (persisted, hashed tokens) ----------
 
+const maxSessions = 512
+
 func (s *Store) AddSession(tokenHash string, p *principal, expiresAt int64) {
 	now := time.Now().Unix()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pruned := make([]*SessionRecord, 0, len(s.data.Sessions)+1)
 	for _, sess := range s.data.Sessions {
-		if sess.ExpiresAt > now {
+		if sess != nil && sess.ExpiresAt > now {
 			pruned = append(pruned, sess)
 		}
+	}
+	if len(pruned) >= maxSessions {
+		pruned = append([]*SessionRecord(nil), pruned[len(pruned)-maxSessions+1:]...)
 	}
 	s.data.Sessions = append(pruned, &SessionRecord{
 		TokenHash: tokenHash, ID: p.ID, Username: p.Username, Role: p.Role, Bootstrap: p.Bootstrap,
@@ -2200,10 +2291,23 @@ func (s *Store) AddSession(tokenHash string, p *principal, expiresAt int64) {
 // SessionByHash returns the stored session for a cookie token hash, deleting it
 // when expired.
 func (s *Store) SessionByHash(hash string, now int64) (*SessionRecord, bool) {
+	s.mu.RLock()
+	for _, sess := range s.data.Sessions {
+		if sess == nil || sess.TokenHash != hash {
+			continue
+		}
+		if sess.ExpiresAt > now {
+			cp := *sess
+			s.mu.RUnlock()
+			return &cp, true
+		}
+		break
+	}
+	s.mu.RUnlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i, sess := range s.data.Sessions {
-		if sess.TokenHash != hash {
+		if sess == nil || sess.TokenHash != hash {
 			continue
 		}
 		if sess.ExpiresAt <= now {
@@ -2221,7 +2325,7 @@ func (s *Store) DeleteSessionByHash(hash string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i, sess := range s.data.Sessions {
-		if sess.TokenHash == hash {
+		if sess != nil && sess.TokenHash == hash {
 			s.data.Sessions = append(s.data.Sessions[:i], s.data.Sessions[i+1:]...)
 			s.dirty = true
 			return true
@@ -2238,6 +2342,9 @@ func (s *Store) removeAccountSessionsLocked(accountID string) {
 	}
 	kept := s.data.Sessions[:0]
 	for _, sess := range s.data.Sessions {
+		if sess == nil {
+			continue
+		}
 		if sess.ID == accountID && !sess.Bootstrap {
 			continue
 		}
@@ -2253,11 +2360,14 @@ func (s *Store) removeAccountSessionsLocked(accountID string) {
 func (s *Store) AccountsList() []*Account {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]*Account, len(s.data.Accounts))
-	for i, a := range s.data.Accounts {
+	out := make([]*Account, 0, len(s.data.Accounts))
+	for _, a := range s.data.Accounts {
+		if a == nil {
+			continue
+		}
 		cp := *a
 		cp.Salt, cp.PassHash = "", ""
-		out[i] = &cp
+		out = append(out, &cp)
 	}
 	return out
 }
@@ -2306,6 +2416,9 @@ func (s *Store) SetAccountRole(id, role string) bool {
 }
 
 func (s *Store) SetAccountPassword(id, password string) bool {
+	if len(password) < 8 || len(password) > 1024 {
+		return false
+	}
 	salt, err := randomToken("", 16)
 	if err != nil {
 		return false
@@ -2314,12 +2427,13 @@ func (s *Store) SetAccountPassword(id, password string) bool {
 	if err != nil {
 		return false
 	}
+	passHash := hex.EncodeToString(pbkdf2SHA256([]byte(password), saltBytes, pbkdf2Iterations, 32))
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, a := range s.data.Accounts {
 		if a.ID == id {
 			a.Salt = salt
-			a.PassHash = hex.EncodeToString(pbkdf2SHA256([]byte(password), saltBytes, pbkdf2Iterations, 32))
+			a.PassHash = passHash
 			a.Iterations = pbkdf2Iterations
 			a.KDF = accountKDFPBKDF2
 			s.removeAccountSessionsLocked(id)
@@ -2462,6 +2576,9 @@ func (s *Store) NoteRateLimit(id string, cooldownSec int64, errMsg string) {
 			k.DownSince = now
 		}
 		k.NextProbe = nextUnavailableProbe(k.DownSince, now)
+		if k.CooldownUntil > k.NextProbe {
+			k.NextProbe = k.CooldownUntil
+		}
 		if errMsg != "" {
 			k.LastError = truncate(s.redactKeyErrorLocked(k, errMsg), 200)
 		}
@@ -2631,6 +2748,47 @@ func truncate(s string, n int) string {
 	return s
 }
 
+// redactSecrets scrubs a provider secret (and its common JSON-escaped form)
+// from text before it is stored or returned to a client.
+func redactSecrets(s, secret string) string {
+	if s == "" || secret == "" {
+		return s
+	}
+	s = strings.ReplaceAll(s, secret, "[redacted]")
+	if b, err := json.Marshal(secret); err == nil {
+		if esc := strings.Trim(string(b), "\""); esc != secret && esc != "" {
+			s = strings.ReplaceAll(s, esc, "[redacted]")
+		}
+	}
+	return s
+}
+
+func redactSecretBytes(b []byte, secret string) []byte {
+	if len(b) == 0 || secret == "" || !bytes.Contains(b, []byte(secret)) {
+		return b
+	}
+	return []byte(redactSecrets(string(b), secret))
+}
+
+func dropNilPointers[T any](items *[]*T) bool {
+	in := *items
+	kept := in[:0]
+	for _, it := range in {
+		if it != nil {
+			kept = append(kept, it)
+		}
+	}
+	if len(kept) == len(in) {
+		return false
+	}
+	if len(kept) == 0 {
+		*items = nil
+	} else {
+		*items = kept
+	}
+	return true
+}
+
 // markShortRecovery records a short (<10m) outage so resumeUnverified does not
 // restart full model verification right after the key recovers.
 func markShortRecovery(k *UpstreamKey, now int64) {
@@ -2650,10 +2808,7 @@ func (s *Store) redactKeyErrorLocked(k *UpstreamKey, msg string) string {
 	if k == nil || msg == "" {
 		return msg
 	}
-	if secret := s.decrypt(k); len(secret) >= 4 {
-		msg = strings.ReplaceAll(msg, secret, "[redacted]")
-	}
-	return msg
+	return redactSecrets(msg, s.decrypt(k))
 }
 
 // RecordProbe stores the outcome of a GET /models probe for one key.
@@ -2677,15 +2832,23 @@ func (s *Store) RecordProbe(id string, models []string, latencyMS int64, failSta
 			k.LastError = ""
 			if models != nil {
 				k.Models = models
-				if len(k.ModelChecks) > 0 {
-					keep := make(map[string]bool, len(models))
-					for _, m := range models {
-						keep[m] = true
+				keep := make(map[string]bool, len(models))
+				for _, m := range models {
+					keep[m] = true
+				}
+				for raw := range k.ModelChecks {
+					if !keep[raw] {
+						delete(k.ModelChecks, raw)
 					}
-					for raw := range k.ModelChecks {
-						if !keep[raw] {
-							delete(k.ModelChecks, raw)
-						}
+				}
+				for raw := range k.ModelTPS {
+					if !keep[raw] {
+						delete(k.ModelTPS, raw)
+					}
+				}
+				for raw := range k.ModelBench {
+					if !keep[raw] {
+						delete(k.ModelBench, raw)
 					}
 				}
 			}
@@ -2700,6 +2863,9 @@ func (s *Store) RecordProbe(id string, models []string, latencyMS int64, failSta
 				k.DownSince = now
 			}
 			k.NextProbe = nextUnavailableProbe(k.DownSince, now)
+			if k.CooldownUntil > k.NextProbe {
+				k.NextProbe = k.CooldownUntil
+			}
 		}
 		s.dirty = true
 		return
@@ -2742,6 +2908,9 @@ func (s *Store) RecordAttempt(id string, ok bool, failStatus string, cooldownSec
 				k.DownSince = now
 			}
 			k.NextProbe = nextUnavailableProbe(k.DownSince, now)
+			if k.CooldownUntil > k.NextProbe {
+				k.NextProbe = k.CooldownUntil
+			}
 			if errMsg != "" {
 				k.LastError = truncate(s.redactKeyErrorLocked(k, errMsg), 200)
 			}
@@ -2896,9 +3065,12 @@ var modelVendorPrefixes = []string{
 // "glm-5.3-flash-free" ≡ "z-ai/glm-5.3-flash:free" -> "glm-5-3-flash".
 func CanonicalModel(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
-	// Strip the " (2/3)" availability suffix our own /v1/models adds.
+	// Strip our own " (2/3)" availability suffix, not arbitrary parentheticals.
 	if i := strings.LastIndex(s, " ("); i > 0 && strings.HasSuffix(s, ")") {
-		s = s[:i]
+		inner := s[i+2 : len(s)-1]
+		if slash := strings.IndexByte(inner, '/'); slash > 0 && allDigits(inner[:slash]) && allDigits(inner[slash+1:]) {
+			s = s[:i]
+		}
 	}
 	if i := strings.Index(s, ":"); i > 0 { // ":free", ":nitro", ...
 		s = s[:i]
@@ -2951,6 +3123,18 @@ func CanonicalModel(raw string) string {
 		return strings.ToLower(strings.TrimSpace(raw))
 	}
 	return s
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func isAutoModel(raw string) bool {
@@ -3324,6 +3508,9 @@ func (s *Store) modelsDetail(includeHidden, freeOnly, uncensoredOnly, autoOnly b
 			}
 			return benchList[i].Provider < benchList[j].Provider
 		})
+		if len(provSet) == 0 {
+			continue // all candidates expired or became unverified
+		}
 		provs := make([]string, 0, len(provSet))
 		for p := range provSet {
 			provs = append(provs, p)
@@ -3357,11 +3544,11 @@ func (s *Store) modelsDetail(includeHidden, freeOnly, uncensoredOnly, autoOnly b
 // keyTryable is like keyAvailable but keeps unknown/error keys optimistic so a
 // real request can still teach us their state.
 func keyTryable(k *UpstreamKey, now int64) bool {
-	return keyAvailable(k, now)
+	return k.Enabled && !localLimitExceeded(k) && k.Status != "invalid" && k.CooldownUntil <= now
 }
 
 func snapAvailable(snap UpstreamSnap, now int64) bool {
-	if !snap.Enabled {
+	if !snap.Enabled || snap.DownSince != 0 {
 		return false
 	}
 	if snap.RequestLimit > 0 && snap.RequestsUsed >= snap.RequestLimit {
@@ -3646,7 +3833,7 @@ func (s *Store) Stats() Stats {
 		st.TotalTokens += ev.TotalTokens
 		st.PromptTokens += ev.PromptTokens
 		st.CompletionTokens += ev.CompTokens
-		if ev.TS >= todayStart {
+		if ev.TS >= todayStart && ev.TS < todayStart+86400 {
 			st.TodayRequests++
 			st.TodayTokens += ev.TotalTokens
 		}
@@ -3693,6 +3880,9 @@ func (s *Store) Stats() Stats {
 	}
 	sort.Slice(st.ByProvider, func(i, j int) bool { return st.ByProvider[i].Tokens > st.ByProvider[j].Tokens })
 	for i := len(s.data.Events) - 1; i >= 0 && len(st.Recent) < recentEventsLimit; i-- {
+		if s.data.Events[i] == nil {
+			continue
+		}
 		cp := *s.data.Events[i]
 		st.Recent = append(st.Recent, &cp)
 	}
@@ -3704,18 +3894,34 @@ func (s *Store) Stats() Stats {
 func (s *Store) UpstreamList() []*UpstreamKey {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]*UpstreamKey, len(s.data.Upstream))
-	for i, k := range s.data.Upstream {
+	out := make([]*UpstreamKey, 0, len(s.data.Upstream))
+	for _, k := range s.data.Upstream {
+		if k == nil {
+			continue
+		}
 		cp := *k
 		cp.SecretLegacy = ""
 		cp.SecretEnc = "" // never serialize ciphertext either; UI gets masked only
+		cp.Models = append([]string(nil), k.Models...)
 		if len(k.ModelChecks) > 0 {
 			cp.ModelChecks = make(map[string]ModelCheck, len(k.ModelChecks))
 			for raw, mc := range k.ModelChecks {
 				cp.ModelChecks[raw] = mc
 			}
 		}
-		out[i] = &cp
+		if len(k.ModelTPS) > 0 {
+			cp.ModelTPS = make(map[string]float64, len(k.ModelTPS))
+			for raw, tps := range k.ModelTPS {
+				cp.ModelTPS[raw] = tps
+			}
+		}
+		if len(k.ModelBench) > 0 {
+			cp.ModelBench = make(map[string]BenchResult, len(k.ModelBench))
+			for raw, br := range k.ModelBench {
+				cp.ModelBench[raw] = br
+			}
+		}
+		out = append(out, &cp)
 	}
 	return out
 }

@@ -209,7 +209,9 @@ func (s *Server) callMCPTool(r *http.Request, p *principal, name string, args js
 		}
 		hidden := *in.Hidden
 		s.store.SetModelHidden(canon, hidden)
-		_ = s.store.Flush()
+		if err := s.store.Flush(); err != nil {
+			return nil, errors.New("could not save configuration")
+		}
 		return map[string]any{"model": canon, "hidden": hidden}, nil
 	case "probe_all_keys":
 		go s.probeAll(false)
@@ -300,7 +302,9 @@ func (s *Server) callMCPTool(r *http.Request, p *principal, name string, args js
 		if in.Enabled != nil && !*in.Enabled {
 			s.store.SetUpstreamEnabled(k.ID, false)
 		}
-		_ = s.store.Flush()
+		if err := s.store.Flush(); err != nil {
+			return nil, errors.New("could not save configuration")
+		}
 		go s.probeAndVerify(k.ID)
 		for _, uk := range s.store.UpstreamList() {
 			if uk.ID == k.ID {
@@ -330,7 +334,9 @@ func (s *Server) callMCPTool(r *http.Request, p *principal, name string, args js
 		if err != nil {
 			return nil, err
 		}
-		_ = s.store.Flush()
+		if err := s.store.Flush(); err != nil {
+			return nil, errors.New("could not save configuration")
+		}
 		return map[string]any{"key": full, "router_key": toRouterJSON(k, time.Now().Unix())}, nil
 	case "rename_provider_key":
 		var in struct {
@@ -350,7 +356,9 @@ func (s *Server) callMCPTool(r *http.Request, p *principal, name string, args js
 		if !s.store.RenameUpstream(in.ID, label) {
 			return nil, errors.New("key not found: " + in.ID)
 		}
-		_ = s.store.Flush()
+		if err := s.store.Flush(); err != nil {
+			return nil, errors.New("could not save configuration")
+		}
 		for _, uk := range s.store.UpstreamList() {
 			if uk.ID == in.ID {
 				return s.toUpstreamJSON(uk, time.Now().Unix()), nil
@@ -370,7 +378,9 @@ func (s *Server) callMCPTool(r *http.Request, p *principal, name string, args js
 		if !s.store.DeleteUpstream(in.ID) {
 			return nil, errors.New("key not found: " + in.ID)
 		}
-		_ = s.store.Flush()
+		if err := s.store.Flush(); err != nil {
+			return nil, errors.New("could not save configuration")
+		}
 		return map[string]any{"deleted": true, "id": in.ID}, nil
 	case "delete_router_key":
 		var in struct {
@@ -385,7 +395,9 @@ func (s *Server) callMCPTool(r *http.Request, p *principal, name string, args js
 		if !s.store.DeleteRouter(in.ID) {
 			return nil, errors.New("key not found: " + in.ID)
 		}
-		_ = s.store.Flush()
+		if err := s.store.Flush(); err != nil {
+			return nil, errors.New("could not save configuration")
+		}
 		return map[string]any{"deleted": true, "id": in.ID}, nil
 	case "chat_completion":
 		var in struct {
@@ -429,7 +441,7 @@ func (s *Server) mcpChat(r *http.Request, model string, messages []json.RawMessa
 		if fail.passthrough {
 			a := fail.attempt
 			s.recordChatEvent(start, canon, auto, "error", &a, usage{}, "")
-			return nil, fmt.Errorf("upstream error %d: %s", fail.status, extractErrorMessage(fail.body))
+			return nil, fmt.Errorf("upstream error %d: %s", fail.status, truncate(extractErrorMessage(fail.body), 200))
 		}
 		s.recordChatEvent(start, canon, auto, "error", nil, usage{}, "")
 		code := fail.status

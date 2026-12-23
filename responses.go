@@ -3,8 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -294,18 +294,21 @@ func chatToResponses(respBytes []byte, display string, u usage) map[string]any {
 		}
 	}
 	status, incomplete := responsesStatus(finish)
-	if resp.Usage != nil && resp.Usage.TotalTokens > 0 {
-		u = *resp.Usage
+	if resp.Usage != nil {
+		u = normalizeUsage(*resp.Usage, u.PromptTokens, u.CompletionTokens)
 	}
 	return responsesSkeleton(id, display, status, output, &u, incomplete, nil)
 }
 
 func (s *Server) responsesAPI(w http.ResponseWriter, r *http.Request, rk *RouterKey) {
 	start := time.Now()
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
-	r.Body.Close()
+	bodyBytes, err := readBody(r, maxV1BodyBytes)
 	if err != nil {
-		writeErr(w, 400, "could not read request body", "invalid_request")
+		if errors.Is(err, errBodyTooLarge) {
+			writeErr(w, 413, "request body too large", "request_too_large")
+		} else {
+			writeErr(w, 400, "could not read request body", "invalid_request")
+		}
 		return
 	}
 	var req responsesRequest
@@ -352,10 +355,8 @@ func (s *Server) responsesAPI(w http.ResponseWriter, r *http.Request, rk *Router
 		if fail.passthrough {
 			a := fail.attempt
 			s.recordChatEvent(start, canon, auto, "error", &a, usage{}, routerID)
-			// Pass the upstream (OpenAI-shaped) error through untouched.
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(fail.status)
-			_, _ = w.Write(fail.body)
+			// Pass the sanitized upstream (OpenAI-shaped) error through untouched.
+			writeRawJSON(w, fail.status, fail.body)
 			return
 		}
 		s.recordChatEvent(start, canon, auto, "error", nil, usage{}, routerID)
@@ -396,14 +397,18 @@ func (s *Server) responsesStream(w http.ResponseWriter, r *http.Request, bodyMap
 				return wr
 			}
 			attemptStart := time.Now()
-			done, u, failStatus, cooldown, errMsg, status := s.tryStream(w, r, a, "/chat/completions", upBytes, promptEst, start, factory)
+			done, u, failStatus, cooldown, errMsg, status, retryable := s.tryStream(w, r, a, "/chat/completions", upBytes, promptEst, start, factory)
 			if !done && (status == 400 || status == 422) && hasThinkingInjection(bodyMap, a.RawModel) {
 				upBytes = rebuildBodyPlain(bodyMap, a.RawModel)
 				attemptStart = time.Now()
-				done, u, failStatus, cooldown, errMsg, status = s.tryStream(w, r, a, "/chat/completions", upBytes, promptEst, start, factory)
+				done, u, failStatus, cooldown, errMsg, status, retryable = s.tryStream(w, r, a, "/chat/completions", upBytes, promptEst, start, factory)
 			}
 			lat := time.Since(attemptStart).Milliseconds()
 			if done {
+				if failStatus != "" {
+					s.recordChatEvent(start, canon, auto, "error", a, u, routerID)
+					return
+				}
 				s.store.RecordAttempt(a.Snap.ID, true, "", 0, lat, u.TotalTokens, "")
 				s.store.RecordThroughput(a.Snap.ID, a.RawModel, u.CompletionTokens, lat)
 				s.recordChatEvent(start, canon, auto, "ok", a, u, routerID)
@@ -412,10 +417,19 @@ func (s *Server) responsesStream(w http.ResponseWriter, r *http.Request, bodyMap
 			if r.Context().Err() != nil {
 				return // client canceled: never punish healthy keys
 			}
-			if failStatus != "" {
+			if auto != "" && status == 400 {
+				retryable = true
+			}
+			if retryable && failStatus != "" {
 				s.store.RecordAttempt(a.Snap.ID, false, failStatus, cooldown, lat, 0, errMsg)
 			}
 			lastErr, lastStatus = errMsg, status
+			if !retryable {
+				cur := *a
+				s.recordChatEvent(start, canon, auto, "error", &cur, usage{}, routerID)
+				writeErr(w, status, truncate(extractErrorMessage([]byte(errMsg)), 1000), "invalid_request")
+				return
+			}
 		}
 		if auto == "" || total >= maxAutoAttempts {
 			break
@@ -445,6 +459,7 @@ type responsesStreamWriter struct {
 	started      bool
 	finished     bool
 	dead         bool
+	err          error
 	createdAt    int64
 	nextOutput   int
 	textItemID   string
@@ -470,9 +485,15 @@ func newResponsesStreamWriter(w http.ResponseWriter, fl http.Flusher, display st
 }
 
 func (wr *responsesStreamWriter) event(name string, payload map[string]any) {
+	if wr.dead || wr.err != nil {
+		return
+	}
 	payload["type"] = name
 	b, _ := json.Marshal(payload)
-	_, _ = fmt.Fprintf(wr.w, "event: %s\ndata: %s\n\n", name, b)
+	if _, err := fmt.Fprintf(wr.w, "event: %s\ndata: %s\n\n", name, b); err != nil {
+		wr.err, wr.dead = err, true
+		return
+	}
 	if wr.fl != nil {
 		wr.fl.Flush()
 	}
@@ -504,6 +525,7 @@ func (wr *responsesStreamWriter) closeText() {
 		"type": "message", "id": itemID, "role": "assistant", "status": "completed",
 		"content": []any{map[string]any{"type": "output_text", "text": text, "annotations": []any{}}},
 	})
+	wr.text.Reset()
 }
 
 func (wr *responsesStreamWriter) closeTools() {
@@ -534,6 +556,9 @@ func sortedIntKeys(m map[int]*respToolItem) []int {
 }
 
 func (wr *responsesStreamWriter) Write(p []byte) (int, error) {
+	if wr.err != nil {
+		return 0, wr.err
+	}
 	if wr.dead || wr.finished {
 		return len(p), nil
 	}
@@ -549,6 +574,9 @@ func (wr *responsesStreamWriter) Write(p []byte) (int, error) {
 		line := wr.pending[:i]
 		wr.pending = wr.pending[i+1:]
 		wr.processLine(line)
+		if wr.err != nil {
+			return 0, wr.err
+		}
 	}
 	if len(wr.pending) > 1<<20 {
 		wr.pending = nil
@@ -601,9 +629,7 @@ func (wr *responsesStreamWriter) processLine(line []byte) {
 		wr.dead, wr.finished = true, true
 		return
 	}
-	if chunk.Usage != nil && chunk.Usage.TotalTokens > 0 {
-		wr.usage = *chunk.Usage
-	}
+	mergeUsage(&wr.usage, chunk.Usage)
 	for _, ch := range chunk.Choices {
 		if len(ch.Delta.Content) > 0 {
 			var cv any
@@ -649,6 +675,8 @@ func (wr *responsesStreamWriter) processLine(line []byte) {
 	}
 }
 
+func (wr *responsesStreamWriter) failed() bool { return wr.dead || wr.err != nil }
+
 func (wr *responsesStreamWriter) finish() {
 	if wr.finished || wr.dead {
 		return
@@ -662,33 +690,20 @@ func (wr *responsesStreamWriter) finish() {
 }
 
 func (wr *responsesStreamWriter) Usage() usage {
-	u := wr.usage
-	if u.TotalTokens == 0 {
-		u.PromptTokens = wr.promptEst
-		u.CompletionTokens = (wr.contentLen + 3) / 4
-		u.TotalTokens = u.PromptTokens + u.CompletionTokens
-	} else {
-		if u.PromptTokens == 0 {
-			u.PromptTokens = wr.promptEst
-		}
-		if u.CompletionTokens == 0 {
-			u.CompletionTokens = u.TotalTokens - u.PromptTokens
-			if u.CompletionTokens < 0 {
-				u.CompletionTokens = 0
-			}
-		}
-	}
-	return u
+	return normalizeUsage(wr.usage, wr.promptEst, (wr.contentLen+3)/4)
 }
 
 // ---------- embeddings ----------
 
 func (s *Server) embeddingsAPI(w http.ResponseWriter, r *http.Request, rk *RouterKey) {
 	start := time.Now()
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
-	r.Body.Close()
+	bodyBytes, err := readBody(r, maxV1BodyBytes)
 	if err != nil {
-		writeErr(w, 400, "could not read request body", "invalid_request")
+		if errors.Is(err, errBodyTooLarge) {
+			writeErr(w, 413, "request body too large", "request_too_large")
+		} else {
+			writeErr(w, 400, "could not read request body", "invalid_request")
+		}
 		return
 	}
 	var bodyMap map[string]json.RawMessage
@@ -730,9 +745,7 @@ func (s *Server) embeddingsAPI(w http.ResponseWriter, r *http.Request, rk *Route
 		if fail.passthrough {
 			a := fail.attempt
 			s.recordChatEvent(start, canon, auto, "error", &a, usage{}, routerID)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(fail.status)
-			_, _ = w.Write(fail.body)
+			writeRawJSON(w, fail.status, fail.body)
 			return
 		}
 		s.recordChatEvent(start, canon, auto, "error", nil, usage{}, routerID)

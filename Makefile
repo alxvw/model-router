@@ -1,5 +1,5 @@
 APP := modelrouter
-GOFLAGS := -trimpath
+GOFLAGS ?= -trimpath
 LDFLAGS := -s -w
 
 .PHONY: build amd64 armv7 arm64 test run clean

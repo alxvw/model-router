@@ -196,8 +196,9 @@ attribution; both files are embedded and served at `/license` and
   `ModelsDetailAll()` adds `Hidden` flags for the Models page; `scoreModel()`
   is a name-based heuristic. API model lists (`/v1/models`, `/v1/models/{id}`
   and MCP `list_models` with `DisplayID` reset to `Canonical`) expose canonical
-  ids only — the `(available/total)` `DisplayID` string stays in the web UI's
-  `/api/models` table/Playground. `HiddenModels` (persisted in `data.json`,
+  ids plus the virtual auto aliases (and Anthropic display aliases when
+  requested in Anthropic shape) — the `(available/total)` `DisplayID` string
+  stays in the web UI's `/api/models` table/Playground. `HiddenModels` (persisted in `data.json`,
   `SetModelHidden`, `POST /api/models/hide`, MCP `set_model_hidden`) removes a
   canonical model from `/v1/models`, `/v1/models/{id}`, `CandidatesFor()`
   (thus named/auto routing, embeddings, responses, playground), `Stats` and
@@ -207,12 +208,18 @@ attribution; both files are embedded and served at `/license` and
   Automatic passes call `probeAll(true)`/`resumeUnverified()` (skip keys whose
   cooldown is active, then resume unresolved model checks); manual
   `/api/probe-all`, MCP `probe_all_keys` and per-key Probe use
-  `probeAll(false)`/`probeOne` and force a check.
+  `probeAll(false)`/`probeOne` and force a check. `probeDueUnavailable()` skips
+  actively cooling keys, acquires a probe slot before claiming `NextProbe`
+  (no duplicate queued probes), and `NextProbe` is clamped to
+  `CooldownUntil` after rate-limit/failure outcomes. Candidate routing keeps
+  `DownSince != 0` keys as optimistic tier-1 fallbacks only while
+  `snapAvailable`/`keyAvailable` report them unavailable; `keyTryable` matches
+  the optimistic fallback for SystemOne.
 - **APIs:** `/v1/chat/completions|completions` (OpenAI), `/v1/messages` +
   `count_tokens` (Anthropic, `x-api-key` or Bearer), `/v1/systemone`
-  (SystemOne-capable keys only: built-in Kilo Code + custom providers flagged
-  `system_one`), `GET /v1/models` (Anthropic shape when `anthropic-version`
-  header present), `/mcp` (admin Basic auth; read tools any role,
+  (verbatim failover proxy for SystemOne-capable keys only: built-in Kilo Code +
+  custom providers flagged `system_one`), `GET /v1/models` (Anthropic shape when `anthropic-version`
+  header present), `/mcp` (HTTP Basic or session cookie auth; read tools any role,
   `chat_completion`/`probe_all_keys`/`probe_provider_key`/
   `verify_provider_key_models`/`add_provider_key`/`add_router_key`/
   `rename_provider_key`/`delete_provider_key`/`delete_router_key`/
@@ -233,8 +240,8 @@ attribution; both files are embedded and served at `/license` and
   are disabled and their sessions dropped in `LoadStore` (fail closed) instead
   of gaining operator access; enforced centrally in `handleAPI`/`callMCPTool`.
   Bootstrap admin = `ADMIN_PASSWORD` env or generated-on-run password written
-  to `<data dir>/bootstrap-password.txt` (0600, not logged; always exists, any
-  username accepted — legacy). Bootstrap sessions store a hash fingerprint of
+  to `<data dir>/bootstrap-password.txt` (0600, not logged; only created when
+  `ADMIN_PASSWORD` is unset; any username accepted — legacy). Bootstrap sessions store a hash fingerprint of
   the current `ADMIN_PASSWORD` and are invalidated when it changes. The
   fully-open fallback requires explicit `cfg.OpenAdmin` (tests/embedders only);
   `loadConfig()` never sets it and `main()` aborts if password generation
@@ -269,10 +276,16 @@ attribution; both files are embedded and served at `/license` and
   `X-Frame-Options: DENY`, `Permissions-Policy`; HSTS when TLS/secure cookies
   are active. Optional `TLS_CERT`/`TLS_KEY` enables HTTPS.
 - Upstream SSRF: `validBaseURL` rejects credentials/query/fragment; upstream
-  dialer blocks loopback/private/link-local/metadata IPs unless
-  `ALLOW_PRIVATE_UPSTREAMS=1`; redirects limited to same host+scheme; dial/TLS/
-  header timeouts and response-header size cap. Stored error text redacts the
-  key secret and truncates input; short `last4` never returns a whole secret.
+  dialer blocks loopback/private/link-local/metadata/CGNAT/benchmarking/
+  documentation/broadcast IPs unless `ALLOW_PRIVATE_UPSTREAMS=1`; redirects
+  limited to same host+scheme; dial/TLS/header timeouts and response-header
+  size cap. Upstream error bodies are scrubbed of the attempted provider secret
+  (including JSON-escaped form) at the `tryOnce`/`tryStream`/probe/test/benchmark
+  boundaries before storage or relay; persisted errors are re-scrubbed on
+  load/import; short `last4` never returns a whole secret. Error text truncates
+  input. Client 400/422 responses are never counted against key health; failed
+  or errored streams are not recorded as successful attempts. Request bodies
+  over 16 MiB on `/v1/*` return 413; JSON decoders reject trailing data.
 - Usage `Event`s never store prompts/responses. Error shapes must match the
   client API (OpenAI / Anthropic / SystemOne) — see `writeErr`,
   `writeAnthropicErr`, `writeSystemOneErr`, `authenticateFmt`.
@@ -287,14 +300,17 @@ attribution; both files are embedded and served at `/license` and
   roles/invalid KDF metadata.
 - Writes are throttled: the background flusher runs every `FLUSH_INTERVAL`
   (default 15m) and only writes when dirty; key/account/provider/config CRUD
-  and startup migrations call `Flush()` synchronously, and graceful shutdown
-  flushes. The store `dirty` flag is cleared under lock in `Flush()` — preserve
-  that pattern.
+  and startup migrations call `Flush()` synchronously (REST returns 500/MCP
+  returns an error on flush failure), and graceful shutdown flushes with errors
+  logged. The store `dirty` flag is cleared under lock in `Flush()` — preserve
+  that pattern. Sessions are capped at `maxSessions` (oldest evicted) and
+  `SessionByHash` uses an RLock fast path.
 
 ## Config (env)
 
 `HOST` (default `127.0.0.1`), `PORT` (default `8471`), `DATA_DIR`/`DATA_FILE`,
-`MODELROUTER_MASTER_KEY`, `ADMIN_PASSWORD` (unset = generated per run, written
+`MODELROUTER_MASTER_KEY` (64-hex recommended; non-hex passphrases are hashed
+with unsalted SHA-256), `ADMIN_PASSWORD` (unset = generated per run, written
 to `<data dir>/bootstrap-password.txt` 0600), `ALLOW_OPEN_V1`,
 `ALLOW_PRIVATE_UPSTREAMS`, `ALLOWED_HOSTS`, `TLS_CERT`/`TLS_KEY`,
 `PROBE_INTERVAL` (5m), `PROBE_TIMEOUT` (10s),
@@ -307,7 +323,11 @@ to `<data dir>/bootstrap-password.txt` 0600), `ALLOW_OPEN_V1`,
 - New endpoints: register in `route()`/`handleV1`, respect the API's error
   shape and auth domain, add a fake-upstream test in `main_test.go`.
 - Fake upstream behaviors: secret prefix `badchat` ⇒ chat 429; `key3` +
-  `quota3` ⇒ probe 429; `/systemone` ⇒ canned noul answer; `stream:true` ⇒ SSE.
+  `quota3` ⇒ probe 429; `/systemone` ⇒ canned noul answer; `stream:true` ⇒ SSE;
+  `echokey-secret` ⇒ 400 reflecting the key (for redaction tests);
+  `streamerr-secret` ⇒ 200 SSE error event. Compose publishes loopback only by
+  default (`ALLOWED_HOSTS` default `127.0.0.1,localhost`); exposing it on LAN
+  requires explicit port mapping and `ALLOWED_HOSTS`.
 - Known shortcuts (documented in README): chars/4 token estimates when
   providers omit `usage`; Anthropic/Responses translations drop provider-specific
   output thinking/reasoning blocks, documents, and server-tool blocks (input

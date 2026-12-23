@@ -11,8 +11,8 @@ One dependency-free Go binary that pools API keys from many OpenAI-compatible
 providers behind a single router key and a single OpenAI-compatible endpoint.
 Ask for `model-router` and it picks the best healthy model; ask for a specific
 model and it fails over across every key/provider offering it. Includes an
-embedded web console, Anthropic/Responses/SystemOne translation, and an MCP
-server. Built for low-power devices and small deployments: stdlib-only Go, one
+embedded web console, Anthropic/Responses translation, a SystemOne failover
+proxy, and an MCP server. Built for low-power devices and small deployments: stdlib-only Go, one
 static binary, no database server, no CDN assets, coalesced writes.
 
 ## Contents
@@ -40,13 +40,13 @@ services:
     image: ghcr.io/alxvw/model-router:latest
     container_name: model-router
     ports:
-      - "8471:8471"
+      - "127.0.0.1:8471:8471"
     volumes:
       - modelrouter-data:/data
     environment:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env or the environment}
       MODELROUTER_MASTER_KEY: ${MODELROUTER_MASTER_KEY:-}
-      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-0.0.0.0}
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-127.0.0.1,localhost}
     read_only: true
     cap_drop:
       - ALL
@@ -63,21 +63,25 @@ volumes:
 ### Run with Docker
 
 ```sh
-docker run -d --name model-router -p 8471:8471 \
+docker run -d --name model-router -p 127.0.0.1:8471:8471 \
   -v modelrouter-data:/data \
   -e ADMIN_PASSWORD="${ADMIN_PASSWORD:?set ADMIN_PASSWORD}" \
   -e MODELROUTER_MASTER_KEY="${MODELROUTER_MASTER_KEY:-}" \
-  -e ALLOWED_HOSTS="${ALLOWED_HOSTS:-0.0.0.0}" \
+  -e ALLOWED_HOSTS="${ALLOWED_HOSTS:-127.0.0.1,localhost}" \
   --read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp \
   ghcr.io/alxvw/model-router:latest
 ```
 
 Both examples require a strong `ADMIN_PASSWORD` (set it in `.env`/the
-environment). They also pass `MODELROUTER_MASTER_KEY` through when set; leave
-it empty to generate `master.key` inside the volume (back that file up), or
-set a fixed 64-hex key/passphrase. Both publish port `8471`; `ALLOWED_HOSTS`
-defaults to `0.0.0.0` (wildcard, any Host) for LAN use. Set it to your public
-domain when using a TLS reverse proxy for stricter Host checking. To build locally instead, run
+environment; `.env*` files are git/docker-ignored). They also pass
+`MODELROUTER_MASTER_KEY` through when set; leave it empty to generate
+`master.key` inside the volume (back that file up), or set a fixed 64-hex key
+(a random passphrase is hashed with unsalted SHA-256, so use a strong one).
+Both publish port `8471` on loopback only by default. To expose it on the LAN
+or through a reverse proxy, change the port mapping to `8471:8471` (or your
+proxy's address), set `ALLOWED_HOSTS` to the exact IP/domain clients use, and
+use TLS (reverse proxy or built-in `TLS_CERT`/`TLS_KEY`) before exposing the
+admin console beyond loopback. To build locally instead, run
 `docker build -t model-router:local .`.
 
 ### Run the binary
@@ -94,15 +98,18 @@ Then:
    verified automatically.
 2. Under **Router keys**, create the key your apps will use (shown once). Set
    optional token/request limits and expiry.
-3. Point any OpenAI-compatible client at `http://<host>:8471/v1`:
+3. Point any OpenAI-compatible client at `http://127.0.0.1:8471/v1` (use your
+   host/domain when you explicitly bind/port-forward it):
 
 ```sh
-curl http://192.168.x.x:8471/v1/chat/completions \
+curl http://127.0.0.1:8471/v1/chat/completions \
   -H "Authorization: Bearer frk_…" \
+  -H "Content-Type: application/json" \
   -d '{"model":"model-router","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-`/v1` fails closed while no router key exists: create one in the UI first.
+`/v1` fails closed while no router key exists: create one in the UI first
+(unless you explicitly opt in with `ALLOW_OPEN_V1=1`).
 
 ## System requirements
 
@@ -245,7 +252,7 @@ Everything is embedded in the binary — `ui.html`, `login.html`, `favicon.svg`,
   (mode `0600`, gzip-compressed compact v2 JSON) and never returned (masked
   `••••last4` only; short secrets are
   not revealed). The master key comes from `MODELROUTER_MASTER_KEY` (64 hex
-  chars or passphrase hashed with SHA-256) or is generated into `master.key`
+  chars, or a strong passphrase hashed with unsalted SHA-256) or is generated into `master.key`
   (0600) beside `data.json`. Startup rejects undecryptable keys and tightens
   loose file modes; back up master key + data together.
 - Router keys are stored as SHA-256 hashes only; full key shown once. Browser
@@ -279,9 +286,12 @@ Everything is embedded in the binary — `ui.html`, `login.html`, `favicon.svg`,
 - Usage events store metadata only — never prompts or responses.
 - The server binds `127.0.0.1` by default. For public access put it behind a
   TLS reverse proxy with `ALLOWED_HOSTS=router.example.com` (or set
-  `TLS_CERT`/`TLS_KEY` for built-in
-  HTTPS), firewall port `8471`, and delete `bootstrap-password.txt` after
-  copying the generated admin password.
+  `TLS_CERT`/`TLS_KEY` with `HOST=0.0.0.0` for built-in HTTPS), firewall port
+  `8471`, and delete `bootstrap-password.txt` after copying the generated admin
+  password (set a stable `ADMIN_PASSWORD` so restarts do not rotate it).
+  Upstream error bodies are scrubbed of the attempted provider key before they
+  are stored or relayed; client 4xx errors are not counted against provider key
+  health. Request bodies over 16 MiB on `/v1/*` return 413.
 
 ## Providers
 
@@ -383,9 +393,9 @@ TokenRouter.io `https://api.tokenrouter.io/v1`, Zhipu international
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `HOST` / `PORT` | `127.0.0.1` / `8471` | Listen address/port (Docker image sets `HOST=0.0.0.0` inside the container while publishing to localhost) |
-| `DATA_DIR` / `DATA_FILE` | `./data` / `$DATA_DIR/data.json` | State file location |
-| `MODELROUTER_MASTER_KEY` | generated `master.key` | Master key (64 hex chars or passphrase) |
+| `HOST` / `PORT` | `127.0.0.1` / `8471` | Listen address/port. The Docker image sets `HOST=0.0.0.0` inside the container; the supplied Compose/run commands publish it on loopback only |
+| `DATA_DIR` / `DATA_FILE` | `./data` / `$DATA_DIR/data.json` | State file location (`DATA_FILE`, when set, overrides `DATA_DIR`) |
+| `MODELROUTER_MASTER_KEY` | generated `master.key` | Master key (64 hex chars, or a strong passphrase — non-hex values are hashed with unsalted SHA-256) |
 | `ADMIN_PASSWORD` | generated per run (`<data dir>/bootstrap-password.txt`, 0600) | Bootstrap admin password; set a strong value for stable/Compose deployments |
 | `ALLOW_OPEN_V1` | off | Explicit opt-in to unauthenticated `/v1` while zero router keys exist (local only; unsafe on public networks) |
 | `ALLOW_PRIVATE_UPSTREAMS` | off | Allow loopback/private/link-local upstream base URLs (blocks SSRF by default) |
@@ -407,25 +417,31 @@ make              # native; cross-compile: amd64 / armv7 / arm64
   `StateDirectory`, binary `/usr/local/bin/modelrouter`, binds `127.0.0.1`,
   sandboxed with `ProtectSystem=strict`, empty capabilities, `UMask=0077`). Put
   `ADMIN_PASSWORD` and optionally `MODELROUTER_MASTER_KEY` in a root-owned
-  `0600` `/etc/default/model-router` file.
+  `0600` `/etc/default/model-router` file. The unit uses a finite restart limit
+  so permanent configuration errors do not crash-loop forever.
 - **Public/TLS:** terminate TLS at a reverse proxy that preserves the original
   `Host` header, set `ALLOWED_HOSTS=your.domain`, and keep port
-  `8471` bound to `127.0.0.1`. Alternatively enable built-in HTTPS with
-  `TLS_CERT=/path/fullchain.pem TLS_KEY=/path/privkey.pem`. Do not expose plain
-  HTTP directly to the internet.
-- **Docker / GHCR:** GitHub Actions (`.github/workflows/ghcr.yml`) publishes
-  multi-arch `linux/amd64`, `linux/arm64` and `linux/arm/v7` images to
-  `ghcr.io/alxvw/model-router` on pushes to `main` and `v*` tags (or manual
-  workflow dispatch); the package is public at
-  `ghcr.io/alxvw/model-router`. The final image is
+  `8471` bound to `127.0.0.1`. For streaming, configure HTTP/1.1, disable
+  proxy buffering (`proxy_buffering off` in nginx), and allow a sufficient
+  read timeout. Prefer built-in HTTPS (`TLS_CERT`/`TLS_KEY` plus
+  `HOST=0.0.0.0`) when possible: behind a TLS-terminating proxy the app cannot
+  see TLS, so set HSTS at the proxy and rewrite `Set-Cookie` to add `Secure`.
+  Do not expose plain HTTP directly to the internet.
+- **Docker / GHCR:** GitHub Actions (`.github/workflows/ghcr.yml`) runs the
+  formatting/vet/test gate and then publishes multi-arch `linux/amd64`,
+  `linux/arm64` and `linux/arm/v7` images to `ghcr.io/alxvw/model-router` on
+  pushes to `main` and `v*` tags (or manual workflow dispatch); the package is
+  public at `ghcr.io/alxvw/model-router`. The final image is
   `scratch` + the static binary + CA certificates + `/licenses`, runs as
   numeric UID `65532`, and Compose runs with a read-only root filesystem and
-  dropped capabilities while `ALLOWED_HOSTS` restricts accepted Host headers.
-  Build locally with
-  `docker build -t model-router:local .`.
+  dropped capabilities; `ALLOWED_HOSTS` defaults to loopback names, and you
+  must set it to the domains/IPs clients use when exposing the port.
+  Build locally with `docker build -t model-router:local .`.
 - **First start without `ADMIN_PASSWORD`:** the generated bootstrap password is
   written to `<data dir>/bootstrap-password.txt` (mode `0600`) and is not
-  printed to logs; copy it and delete the file.
+  printed to logs; copy it and delete the file. Without `ADMIN_PASSWORD` every
+  restart generates a new password (and invalidates old bootstrap sessions), so
+  set a stable `ADMIN_PASSWORD` for persistent deployments.
 
 ## Development
 

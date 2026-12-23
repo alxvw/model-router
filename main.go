@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/subtle"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -82,6 +83,9 @@ func envHosts(name string) []string {
 func envDuration(name string, def time.Duration) time.Duration {
 	if v := os.Getenv(name); v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			if d < time.Second {
+				d = time.Second
+			}
 			return d
 		}
 	}
@@ -210,6 +214,7 @@ type Server struct {
 
 type authFailure struct {
 	failures     int
+	lastFailure  time.Time
 	blockedUntil time.Time
 }
 
@@ -234,7 +239,18 @@ func blockedPublicIP(ip net.IP) bool {
 		return true
 	}
 	if v4 := ip.To4(); v4 != nil {
-		if v4[0] == 0 || (v4[0] == 100 && v4[1]&0xc0 == 64) { // "this" and CGNAT ranges
+		switch {
+		case v4[0] == 0, v4[0] >= 240: // "this" and reserved/broadcast
+			return true
+		case v4[0] == 100 && v4[1]&0xc0 == 64: // CGNAT
+			return true
+		case v4[0] == 192 && v4[1] == 0 && (v4[2] == 0 || v4[2] == 2): // IETF protocol / TEST-NET-1
+			return true
+		case v4[0] == 198 && (v4[1] == 18 || v4[1] == 19): // benchmarking
+			return true
+		case v4[0] == 198 && v4[1] == 51 && v4[2] == 100: // TEST-NET-2
+			return true
+		case v4[0] == 203 && v4[1] == 0 && v4[2] == 113: // TEST-NET-3
 			return true
 		}
 	}
@@ -323,8 +339,13 @@ const (
 
 var (
 	dummyAuthSalt = []byte("model-router-dummy-salt")
-	dummyAuthHash = hashPassword("model-router-dummy-password", dummyAuthSalt, passwordIterations)
+	dummyAuthHash = hex.EncodeToString(pbkdf2SHA256([]byte("model-router-dummy-password"), dummyAuthSalt, pbkdf2Iterations, 32))
 )
+
+func verifyDummyPassword(pass string) bool {
+	got := hex.EncodeToString(pbkdf2SHA256([]byte(pass), dummyAuthSalt, pbkdf2Iterations, 32))
+	return subtle.ConstantTimeCompare([]byte(got), []byte(dummyAuthHash)) == 1
+}
 
 // checkCredentials validates a username/password pair and returns the
 // principal, or a user-facing error message. Bootstrap admin: any username
@@ -349,7 +370,7 @@ func (s *Server) checkCredentials(user, pass string) (*principal, string) {
 	}
 	// Unknown/disabled accounts still pay for a dummy derivation so response
 	// timing does not reveal valid usernames.
-	_ = verifyPassword(dummyAuthHash, dummyAuthSalt, passwordIterations, pass)
+	_ = verifyDummyPassword(pass)
 	return nil, fail
 }
 
@@ -368,7 +389,7 @@ func (s *Server) authAllowed(r *http.Request, user string) bool {
 	defer s.authMu.Unlock()
 	if len(s.authFails) > 2048 {
 		for k, f := range s.authFails {
-			if now.After(f.blockedUntil.Add(5 * time.Minute)) {
+			if now.After(f.blockedUntil) && !f.lastFailure.IsZero() && now.Sub(f.lastFailure) > 30*time.Minute {
 				delete(s.authFails, k)
 			}
 		}
@@ -397,6 +418,7 @@ func (s *Server) noteAuthFailure(r *http.Request, user string) {
 			s.authFails[item.key] = f
 		}
 		f.failures++
+		f.lastFailure = now
 		if f.failures >= item.threshold {
 			exp := f.failures - item.threshold
 			if exp > 5 {
@@ -493,6 +515,9 @@ func (s *Server) principalFromRequest(r *http.Request) *principal {
 		return p // session wins over cached HTTP Basic credentials
 	}
 	if user, pass, ok := r.BasicAuth(); ok && pass != "" {
+		if len(user) > 128 || len(pass) > 1024 {
+			return nil
+		}
 		if !s.authAllowed(r, user) || !s.acquireAuthSlot() {
 			return nil
 		}
@@ -520,6 +545,24 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.WriteHeader(status)
+	_, _ = w.Write(b)
+}
+
+func (s *Server) flushAPI(w http.ResponseWriter) bool {
+	if err := s.store.Flush(); err != nil {
+		log.Printf("flush configuration: %v", err)
+		writeErr(w, 500, "could not save configuration", "server_error")
+		return false
+	}
+	return true
+}
+
+// writeRawJSON relays an already-sanitized upstream JSON body with no-store.
+func writeRawJSON(w http.ResponseWriter, status int, b []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	_, _ = w.Write(b)
 }
@@ -633,9 +676,32 @@ func (s *Server) authenticateFmt(w http.ResponseWriter, r *http.Request, f errFo
 	return rk, true
 }
 
+var errBodyTooLarge = errors.New("request body too large")
+
+const maxV1BodyBytes = 16 << 20
+
+func readBody(r *http.Request, max int64) ([]byte, error) {
+	defer r.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(r.Body, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > max {
+		return nil, errBodyTooLarge
+	}
+	return b, nil
+}
+
 func decodeBody(r *http.Request, v any) error {
 	defer r.Body.Close()
-	return json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(v)
+	dec := json.NewDecoder(io.LimitReader(r.Body, (1<<20)+1))
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("trailing JSON data")
+	}
+	return nil
 }
 
 func validBaseURL(raw string) bool {
@@ -686,6 +752,10 @@ func retryHintApplies(status int, body string) bool {
 func (s *Server) probeOne(id string) {
 	s.probeSem <- struct{}{}
 	defer func() { <-s.probeSem }()
+	s.probeOneWithSlot(id)
+}
+
+func (s *Server) probeOneWithSlot(id string) {
 	snap, ok := s.store.upstreamByID(id)
 	if !ok || !snap.Enabled {
 		return
@@ -695,7 +765,7 @@ func (s *Server) probeOne(id string) {
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, snap.BaseURL+"/models", nil)
 	if err != nil {
-		s.store.RecordProbe(id, nil, 0, "error", 0, err.Error())
+		s.store.RecordProbe(id, nil, 0, "error", 0, redactSecrets(err.Error(), snap.Secret))
 		return
 	}
 	if snap.Secret != "" {
@@ -704,14 +774,15 @@ func (s *Server) probeOne(id string) {
 	resp, err := s.probe.Do(req)
 	latency := time.Since(start).Milliseconds()
 	if err != nil {
-		s.store.RecordProbe(id, nil, latency, "error", 0, err.Error())
+		s.store.RecordProbe(id, nil, latency, "error", 0, redactSecrets(err.Error(), snap.Secret))
 		return
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode != 200 {
-		st, cd, _ := classify(resp.StatusCode, string(body), rateLimitWaitSec(resp.Header, string(body)))
-		s.store.RecordProbe(id, nil, latency, st, cd, fmt.Sprintf("GET /models -> %d %s", resp.StatusCode, truncate(string(body), 120)))
+		safe := redactSecrets(string(body), snap.Secret)
+		st, cd, _ := classify(resp.StatusCode, safe, rateLimitWaitSec(resp.Header, safe))
+		s.store.RecordProbe(id, nil, latency, st, cd, fmt.Sprintf("GET /models -> %d %s", resp.StatusCode, truncate(safe, 120)))
 		return
 	}
 	var parsed struct {
@@ -726,7 +797,7 @@ func (s *Server) probeOne(id string) {
 	models := make([]string, 0, len(parsed.Data))
 	seen := map[string]bool{}
 	for _, m := range parsed.Data {
-		if m.ID != "" && !seen[m.ID] {
+		if m.ID != "" && len(m.ID) <= 256 && !seen[m.ID] {
 			seen[m.ID] = true
 			models = append(models, m.ID)
 		}
@@ -765,14 +836,22 @@ func (s *Server) probeDueUnavailable() {
 	now := time.Now().Unix()
 	claim := now + int64(s.cfg.ProbeTimeout.Seconds()) + 5
 	for _, k := range s.store.UpstreamList() {
-		if !k.Enabled || k.DownSince == 0 {
+		if !k.Enabled || k.DownSince == 0 || k.CooldownUntil > now {
 			continue
 		}
 		if k.NextProbe > 0 && k.NextProbe > now {
 			continue
 		}
+		select {
+		case s.probeSem <- struct{}{}:
+		default:
+			return // slots busy: retry on the next tick without duplicate claims
+		}
 		s.store.DeferProbe(k.ID, claim)
-		go s.probeOne(k.ID)
+		go func(id string) {
+			defer func() { <-s.probeSem }()
+			s.probeOneWithSlot(id)
+		}(k.ID)
 	}
 }
 
@@ -1051,27 +1130,30 @@ func (s *Server) testModelAccess(snap UpstreamSnap, rawModel string) (string, st
 	}
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
 	resp.Body.Close()
-	if retryHintApplies(resp.StatusCode, string(b)) {
+	safe := redactSecretBytes(b, snap.Secret)
+	bodyText := string(safe)
+	waitSec := rateLimitWaitSec(resp.Header, string(b))
+	if retryHintApplies(resp.StatusCode, bodyText) && !(resp.StatusCode == 429 && waitSec > 0) {
 		// "…please retry": model exists, just busy upstream — mark ok + slowest.
-		return "retry_slow", truncate(extractErrorMessage(b), 160), 0
+		return "retry_slow", truncate(extractErrorMessage(safe), 160), 0
 	}
 	switch resp.StatusCode {
 	case 200:
 		return "ok", "", 0
 	case 401:
-		return "abort", "invalid key: " + truncate(extractErrorMessage(b), 160), 0
+		return "abort", "invalid key: " + truncate(extractErrorMessage(safe), 160), 0
 	case 400, 402, 403, 404, 422:
 		// Per-model rejections (plan/trial/credits for this model, unknown
 		// model): keep going so the rest of the catalog is still checked.
-		return "unavailable", truncate(extractErrorMessage(b), 200), 0
+		return "unavailable", truncate(extractErrorMessage(safe), 200), 0
 	case 429:
-		wait := time.Duration(rateLimitWaitSec(resp.Header, string(b))) * time.Second
+		wait := time.Duration(waitSec) * time.Second
 		if wait <= 0 {
 			wait = 30 * time.Second
 		}
-		return "rate_limited", truncate(extractErrorMessage(b), 160), wait
+		return "rate_limited", truncate(extractErrorMessage(safe), 160), wait
 	default:
-		return "error", fmt.Sprintf("%d %s", resp.StatusCode, truncate(extractErrorMessage(b), 160)), 0
+		return "error", fmt.Sprintf("%d %s", resp.StatusCode, truncate(extractErrorMessage(safe), 160)), 0
 	}
 }
 
@@ -1110,6 +1192,9 @@ func (s *Server) runBenchmark(tasks []benchTask) {
 	sem := make(chan struct{}, 2)
 	var wg sync.WaitGroup
 	for _, t := range tasks {
+		if len(t.Attempts) == 0 {
+			continue
+		}
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(t benchTask) {
@@ -1135,7 +1220,9 @@ func (s *Server) runBenchmark(tasks []benchTask) {
 	s.bench.Current = ""
 	s.bench.CurrentProvider = ""
 	s.benchMu.Unlock()
-	_ = s.store.Flush()
+	if err := s.store.Flush(); err != nil {
+		log.Printf("flush benchmark results: %v", err)
+	}
 }
 
 // rawContentLen counts text bytes in a streamed delta content field (string,
@@ -1200,20 +1287,22 @@ func (s *Server) benchmarkAttempt(a Attempt) (int64, float64, int64, error) {
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		body := string(b)
-		errMsg := truncate(extractErrorMessage(b), 160)
+		safe := redactSecretBytes(b, a.Snap.Secret)
+		body := string(safe)
+		errMsg := truncate(extractErrorMessage(safe), 160)
 		if errMsg == "" {
 			errMsg = fmt.Sprintf("upstream %d", resp.StatusCode)
 		}
-		if retryHintApplies(resp.StatusCode, body) {
+		waitSec := rateLimitWaitSec(resp.Header, string(b))
+		if retryHintApplies(resp.StatusCode, body) && !(resp.StatusCode == 429 && waitSec > 0) {
 			s.store.RecordModelRetry(a.Snap.ID, a.RawModel)
 			return 0, 0, 0, fmt.Errorf("model busy: %s", errMsg)
 		}
 		if modelScopedFailure(resp.StatusCode, body) {
-			s.store.RecordModelCheck(a.Snap.ID, a.RawModel, "unavailable", truncate(extractErrorMessage(b), 200))
+			s.store.RecordModelCheck(a.Snap.ID, a.RawModel, "unavailable", extractErrorMessage(safe))
 			return 0, 0, 0, fmt.Errorf("unavailable: %s", errMsg)
 		}
-		st, cd, _ := classify(resp.StatusCode, body, rateLimitWaitSec(resp.Header, body))
+		st, cd, _ := classify(resp.StatusCode, body, waitSec)
 		s.store.RecordAttempt(a.Snap.ID, false, st, cd, time.Since(start).Milliseconds(), 0, errMsg)
 		return 0, 0, 0, fmt.Errorf("upstream %d: %s", resp.StatusCode, errMsg)
 	}
@@ -1229,8 +1318,11 @@ func (s *Server) benchmarkAttempt(a Attempt) (int64, float64, int64, error) {
 			continue
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "" || data == "[DONE]" {
+		if data == "" {
 			continue
+		}
+		if data == "[DONE]" {
+			break
 		}
 		var chunk struct {
 			Usage   *usage `json:"usage"`
@@ -1308,6 +1400,9 @@ func parseRetryAfterDuration(h http.Header) time.Duration {
 		return 0
 	}
 	if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+		if maxSec := int64(366 * 24 * 3600); n > maxSec {
+			n = maxSec
+		}
 		return time.Duration(n) * time.Second
 	}
 	if t, err := http.ParseTime(v); err == nil {
@@ -1322,39 +1417,50 @@ func parseRetryAfterDuration(h http.Header) time.Duration {
 // (e.g. "Rate limit reached. You can send your next request in 26 s.").
 func parseRetryHint(body string) time.Duration {
 	lb := strings.ToLower(body)
-	i := strings.Index(lb, " in ")
-	if i < 0 {
-		return 0
-	}
-	rest := lb[i+4:]
-	if end := strings.IndexAny(rest, ".\"\n,;"); end >= 0 {
-		rest = rest[:end]
-	}
-	fields := strings.Fields(rest)
-	var total time.Duration
-	found := false
-	for j := 0; j+1 < len(fields); j++ {
-		n, err := strconv.Atoi(fields[j])
-		if err != nil {
-			continue
+	for off := 0; ; {
+		rel := strings.Index(lb[off:], " in ")
+		if rel < 0 {
+			return 0
 		}
-		unit := strings.Trim(fields[j+1], ".,;")
-		switch {
-		case unit == "s" || strings.HasPrefix(unit, "sec"):
-			total += time.Duration(n) * time.Second
-			found = true
-		case unit == "m" || strings.HasPrefix(unit, "min"):
-			total += time.Duration(n) * time.Minute
-			found = true
-		case unit == "h" || strings.HasPrefix(unit, "hour"):
-			total += time.Duration(n) * time.Hour
-			found = true
+		rest := lb[off+rel+4:]
+		if end := strings.IndexAny(rest, ".\"\n"); end >= 0 {
+			rest = rest[:end]
+		}
+		fields := strings.Fields(rest)
+		var total time.Duration
+		found := false
+		for j := 0; j+1 < len(fields); j++ {
+			n, err := strconv.Atoi(fields[j])
+			if err != nil || n <= 0 {
+				continue
+			}
+			if n > 1_000_000 {
+				n = 1_000_000
+			}
+			unit := strings.Trim(fields[j+1], ".,;")
+			switch {
+			case unit == "s" || strings.HasPrefix(unit, "sec"):
+				total += time.Duration(n) * time.Second
+				found = true
+			case unit == "m" || strings.HasPrefix(unit, "min"):
+				total += time.Duration(n) * time.Minute
+				found = true
+			case unit == "h" || strings.HasPrefix(unit, "hour"):
+				total += time.Duration(n) * time.Hour
+				found = true
+			}
+			if total > 366*24*time.Hour {
+				total = 366 * 24 * time.Hour
+			}
+		}
+		if found {
+			return total
+		}
+		off += rel + 4
+		if off >= len(lb) {
+			return 0
 		}
 	}
-	if !found {
-		return 0
-	}
-	return total
 }
 
 // modelScopedFailure reports whether an upstream 4xx looks like a rejection of
@@ -1520,11 +1626,15 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, p *principal)
 			writeErr(w, 400, err.Error(), "invalid_request")
 			return
 		}
-		_ = s.store.Flush()
+		if !s.flushAPI(w) {
+			return
+		}
 		writeJSON(w, 201, toAccountJSON(acct))
 	case r.Method == http.MethodDelete && len(parts) == 3 && parts[1] == "accounts":
 		s.store.DeleteAccount(parts[2])
-		_ = s.store.Flush()
+		if !s.flushAPI(w) {
+			return
+		}
 		writeJSON(w, 200, map[string]any{"deleted": true})
 	case len(parts) == 4 && parts[1] == "accounts":
 		id, action := parts[2], parts[3]
@@ -1544,7 +1654,9 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, p *principal)
 				enabled = *in.Enabled
 			}
 			s.store.SetAccountEnabled(id, enabled)
-			_ = s.store.Flush()
+			if !s.flushAPI(w) {
+				return
+			}
 			writeJSON(w, 200, map[string]any{"enabled": enabled})
 		case r.Method == http.MethodPost && action == "role":
 			var in struct {
@@ -1555,7 +1667,9 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, p *principal)
 				writeErr(w, 400, "invalid role (admin|operator) or unknown account", "invalid_request")
 				return
 			}
-			_ = s.store.Flush()
+			if !s.flushAPI(w) {
+				return
+			}
 			writeJSON(w, 200, map[string]any{"role": in.Role})
 		case r.Method == http.MethodPost && action == "password":
 			var in struct {
@@ -1573,8 +1687,13 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, p *principal)
 				writeErr(w, 404, "account not found", "not_found")
 				return
 			}
-			s.store.SetAccountPassword(id, in.Password)
-			_ = s.store.Flush()
+			if !s.store.SetAccountPassword(id, in.Password) {
+				writeErr(w, 400, "could not update password", "invalid_request")
+				return
+			}
+			if !s.flushAPI(w) {
+				return
+			}
 			writeJSON(w, 200, map[string]any{"ok": true})
 		default:
 			writeErr(w, 404, "not found", "not_found")
@@ -1596,7 +1715,9 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, p *principal)
 			return
 		}
 		prov := s.store.AddCustomProvider(in.Label, in.BaseURL, in.SystemOne)
-		_ = s.store.Flush()
+		if !s.flushAPI(w) {
+			return
+		}
 		writeJSON(w, 201, prov)
 	case r.Method == http.MethodDelete && len(parts) == 3 && parts[1] == "providers":
 		id := parts[2]
@@ -1609,7 +1730,9 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, p *principal)
 			writeErr(w, 409, "provider is still used by upstream keys — delete those keys first", "conflict")
 			return
 		}
-		_ = s.store.Flush()
+		if !s.flushAPI(w) {
+			return
+		}
 		writeJSON(w, 200, map[string]any{"deleted": deleted})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/upstream-keys":
 		out := []upstreamJSON{}
@@ -1661,8 +1784,11 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, p *principal)
 		}
 		if in.Enabled != nil && !*in.Enabled {
 			s.store.SetUpstreamEnabled(k.ID, false)
+			k.Enabled = false
 		}
-		_ = s.store.Flush()
+		if !s.flushAPI(w) {
+			return
+		}
 		go s.probeAndVerify(k.ID)
 		writeJSON(w, 201, s.toUpstreamJSON(k, now))
 	case r.Method == http.MethodGet && r.URL.Path == "/api/router-keys":
@@ -1694,7 +1820,9 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, p *principal)
 			writeErr(w, 500, err.Error(), "server_error")
 			return
 		}
-		_ = s.store.Flush()
+		if !s.flushAPI(w) {
+			return
+		}
 		writeJSON(w, 201, map[string]any{"key": full, "router_key": toRouterJSON(k, now)})
 	case r.Method == http.MethodPost && r.URL.Path == "/api/probe-all":
 		go s.probeAll(false)
@@ -1815,7 +1943,9 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, p *principal)
 			return
 		}
 		s.store.SetModelHidden(canon, in.Hidden)
-		_ = s.store.Flush()
+		if !s.flushAPI(w) {
+			return
+		}
 		writeJSON(w, 200, map[string]any{"model": canon, "hidden": in.Hidden})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/stats":
 		st := s.store.Stats()
@@ -1878,7 +2008,9 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, p *principal)
 		writeJSON(w, 200, map[string]any{"imported": true})
 	case r.Method == http.MethodPost && r.URL.Path == "/api/stats/reset":
 		s.store.ResetStats()
-		_ = s.store.Flush()
+		if !s.flushAPI(w) {
+			return
+		}
 		writeJSON(w, 200, map[string]any{"reset": true})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/requests":
 		// Full stored request history, newest first (events only — prompts and
@@ -1886,11 +2018,15 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, p *principal)
 		writeJSON(w, 200, s.store.EventsList())
 	case r.Method == http.MethodDelete && len(parts) == 3 && parts[1] == "upstream-keys":
 		s.store.DeleteUpstream(parts[2])
-		_ = s.store.Flush()
+		if !s.flushAPI(w) {
+			return
+		}
 		writeJSON(w, 200, map[string]any{"deleted": true})
 	case r.Method == http.MethodDelete && len(parts) == 3 && parts[1] == "router-keys":
 		s.store.DeleteRouter(parts[2])
-		_ = s.store.Flush()
+		if !s.flushAPI(w) {
+			return
+		}
 		writeJSON(w, 200, map[string]any{"deleted": true})
 	// actions: /api/upstream-keys/{id}/probe|toggle|reset , /api/router-keys/{id}/toggle|reset
 	case len(parts) == 4 && parts[1] == "upstream-keys":
@@ -1925,14 +2061,18 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, p *principal)
 				enabled = *in.Enabled
 			}
 			s.store.SetUpstreamEnabled(id, enabled)
-			_ = s.store.Flush()
+			if !s.flushAPI(w) {
+				return
+			}
 			if enabled {
 				go s.probeAndVerify(id)
 			}
 			writeJSON(w, 200, map[string]any{"enabled": enabled})
 		case r.Method == http.MethodPost && action == "reset":
 			s.store.ResetUpstreamCounters(id)
-			_ = s.store.Flush()
+			if !s.flushAPI(w) {
+				return
+			}
 			writeJSON(w, 200, map[string]any{"reset": true})
 		case r.Method == http.MethodPost && action == "rename":
 			var in struct {
@@ -1951,7 +2091,9 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, p *principal)
 				writeErr(w, 404, "key not found", "not_found")
 				return
 			}
-			_ = s.store.Flush()
+			if !s.flushAPI(w) {
+				return
+			}
 			for _, k := range s.store.UpstreamList() {
 				if k.ID == id {
 					writeJSON(w, 200, s.toUpstreamJSON(k, time.Now().Unix()))
@@ -2004,11 +2146,15 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, p *principal)
 				enabled = *in.Enabled
 			}
 			s.store.SetRouterEnabled(id, enabled)
-			_ = s.store.Flush()
+			if !s.flushAPI(w) {
+				return
+			}
 			writeJSON(w, 200, map[string]any{"enabled": enabled})
 		case r.Method == http.MethodPost && action == "reset":
 			s.store.ResetRouterCounters(id)
-			_ = s.store.Flush()
+			if !s.flushAPI(w) {
+				return
+			}
 			writeJSON(w, 200, map[string]any{"reset": true})
 		default:
 			writeErr(w, 404, "not found", "not_found")
@@ -2068,7 +2214,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		user := strings.TrimSpace(r.PostFormValue("username"))
 		pass := r.PostFormValue("password")
-		if user == "" || pass == "" {
+		if user == "" || pass == "" || len(user) > 128 || len(pass) > 1024 || strings.ContainsAny(user, " \t\r\n") {
 			writeHTML(w, 401, renderLoginPage("Enter your username and password.", user))
 			return
 		}
@@ -2089,7 +2235,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			writeHTML(w, 500, renderLoginPage("Could not start a session. Try again.", user))
 			return
 		}
-		_ = s.store.Flush()
+		if err := s.store.Flush(); err != nil {
+			log.Printf("flush login session: %v", err)
+			s.store.DeleteSessionByHash(hashKey(tok))
+			writeHTML(w, 500, renderLoginPage("Could not save the session. Try again.", user))
+			return
+		}
 		s.setSessionCookie(w, r, tok, int(sessionTTL/time.Second))
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	default:
@@ -2103,7 +2254,11 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.destroySession(r)
-	_ = s.store.Flush()
+	if err := s.store.Flush(); err != nil {
+		log.Printf("flush logout session: %v", err)
+		writeHTML(w, 500, renderLoginPage("Could not sign out safely. Try again.", ""))
+		return
+	}
 	s.setSessionCookie(w, r, "", -1)
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
@@ -2307,6 +2462,9 @@ func main() {
 	if (cfg.TLSCert == "") != (cfg.TLSKey == "") {
 		log.Fatal("TLS_CERT and TLS_KEY must both be set")
 	}
+	if p, err := strconv.Atoi(cfg.Port); err != nil || p < 1 || p > 65535 {
+		log.Fatalf("invalid PORT %q (must be 1-65535)", cfg.Port)
+	}
 	dataDir := filepath.Dir(cfg.DataFile)
 	masterKey, err := loadMasterKey(dataDir)
 	if err != nil {
@@ -2326,6 +2484,9 @@ func main() {
 			log.Fatalf("write bootstrap password: %v", err)
 		}
 		log.Printf("generated admin password written to %s (mode 0600)", path)
+	} else {
+		// Remove a stale generated-password file once a stable password is configured.
+		_ = os.Remove(filepath.Join(dataDir, "bootstrap-password.txt"))
 	}
 
 	// Background: low-frequency coalesced flush (minimizes SD/SSD wear; config
@@ -2334,7 +2495,9 @@ func main() {
 		t := time.NewTicker(cfg.FlushInterval)
 		defer t.Stop()
 		for range t.C {
-			_ = store.Flush()
+			if err := store.Flush(); err != nil {
+				log.Printf("periodic store flush: %v", err)
+			}
 		}
 	}()
 	go func() {
@@ -2396,7 +2559,9 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(ctx)
-	_ = store.Flush()
+	if err := store.Flush(); err != nil {
+		log.Printf("final store flush: %v", err)
+	}
 	log.Println("shutdown complete")
 }
 
@@ -2547,6 +2712,73 @@ type usage struct {
 	PromptTokens     int64 `json:"prompt_tokens"`
 	CompletionTokens int64 `json:"completion_tokens"`
 	TotalTokens      int64 `json:"total_tokens"`
+}
+
+// mergeUsage copies any positive fields from a streamed usage chunk into dst.
+func mergeUsage(dst *usage, src *usage) {
+	if dst == nil || src == nil {
+		return
+	}
+	if src.PromptTokens > 0 {
+		dst.PromptTokens = src.PromptTokens
+	}
+	if src.CompletionTokens > 0 {
+		dst.CompletionTokens = src.CompletionTokens
+	}
+	if src.TotalTokens > 0 {
+		dst.TotalTokens = src.TotalTokens
+	}
+}
+
+// normalizeUsage keeps every positive provider-reported count, fills missing
+// fields from local estimates, and derives missing totals.
+func normalizeUsage(u usage, promptEst, compEst int64) usage {
+	if u.PromptTokens < 0 {
+		u.PromptTokens = 0
+	}
+	if u.CompletionTokens < 0 {
+		u.CompletionTokens = 0
+	}
+	if u.TotalTokens < 0 {
+		u.TotalTokens = 0
+	}
+	if promptEst < 0 {
+		promptEst = 0
+	}
+	if compEst < 0 {
+		compEst = 0
+	}
+	if u.TotalTokens == 0 {
+		if u.PromptTokens == 0 {
+			u.PromptTokens = promptEst
+		}
+		if u.CompletionTokens == 0 {
+			u.CompletionTokens = compEst
+		}
+		u.TotalTokens = u.PromptTokens + u.CompletionTokens
+		return u
+	}
+	if u.PromptTokens == 0 && u.CompletionTokens == 0 {
+		if promptEst > 0 && promptEst < u.TotalTokens {
+			u.PromptTokens = promptEst
+			u.CompletionTokens = u.TotalTokens - promptEst
+		} else {
+			u.PromptTokens = u.TotalTokens
+		}
+		return u
+	}
+	if u.PromptTokens == 0 {
+		if u.TotalTokens > u.CompletionTokens {
+			u.PromptTokens = u.TotalTokens - u.CompletionTokens
+		}
+	}
+	if u.CompletionTokens == 0 && u.TotalTokens > u.PromptTokens {
+		u.CompletionTokens = u.TotalTokens - u.PromptTokens
+	}
+	if sum := u.PromptTokens + u.CompletionTokens; sum > u.TotalTokens {
+		u.TotalTokens = sum
+	}
+	return u
 }
 
 func estimateTokensFromText(s string) int64 {
@@ -2908,23 +3140,13 @@ func (s *Server) executeChat(ctx context.Context, start time.Time, bodyMap map[s
 			}
 			lat := time.Since(attemptStart).Milliseconds()
 			if status == 200 {
-				if u.TotalTokens == 0 {
-					u.PromptTokens = promptEst
-					u.CompletionTokens = estimateCompletionFromJSON(respBytes)
-					u.TotalTokens = u.PromptTokens + u.CompletionTokens
-				} else if u.PromptTokens == 0 && u.TotalTokens > 0 {
-					u.PromptTokens = promptEst
-					u.CompletionTokens = u.TotalTokens - promptEst
-					if u.CompletionTokens < 0 {
-						u.CompletionTokens = 0
-					}
-				}
+				u = normalizeUsage(u, promptEst, estimateCompletionFromJSON(respBytes))
 				s.store.RecordAttempt(a.Snap.ID, true, "", 0, lat, u.TotalTokens, "")
 				s.store.RecordThroughput(a.Snap.ID, a.RawModel, u.CompletionTokens, lat)
 				s.store.RecordModelCheck(a.Snap.ID, a.RawModel, "ok", "")
 				return *a, u, respBytes, nil
 			}
-			if retryHintApplies(status, errMsg) {
+			if retryHintApplies(status, errMsg) && !(status == 429 && retryAfter > 0) {
 				// Model-level "please retry" (e.g. "every provider is rate
 				// limiting this model. please retry"): keep the model ok but
 				// pinned to the slowest throughput, keep the key healthy, and
@@ -2937,7 +3159,7 @@ func (s *Server) executeChat(ctx context.Context, start time.Time, bodyMap map[s
 				// Model rejected on this key (plan/trial/credits for this model,
 				// unknown model): remember it unavailable, keep the key healthy
 				// and fail over to the next model/key.
-				s.store.RecordModelCheck(a.Snap.ID, a.RawModel, "unavailable", truncate(extractErrorMessage(respBytes), 200))
+				s.store.RecordModelCheck(a.Snap.ID, a.RawModel, "unavailable", extractErrorMessage(respBytes))
 				lastErr, lastStatus = errMsg, status
 				continue
 			}
@@ -2950,7 +3172,11 @@ func (s *Server) executeChat(ctx context.Context, start time.Time, bodyMap map[s
 			if auto != "" && status == 400 {
 				retryable = true
 			}
-			s.store.RecordAttempt(a.Snap.ID, false, failStatus, cooldown, lat, 0, errMsg)
+			// Client request errors (400/422) are not the key's fault: fail over in
+			// auto mode without poisoning healthy keys and relay the error otherwise.
+			if retryable && status != 400 && status != 422 {
+				s.store.RecordAttempt(a.Snap.ID, false, failStatus, cooldown, lat, 0, errMsg)
+			}
 			lastErr, lastStatus = errMsg, status
 			if !retryable {
 				return *a, usage{}, respBytes, &chatFailure{status: status, body: respBytes, errMsg: errMsg, passthrough: true, attempt: *a}
@@ -2982,7 +3208,7 @@ func (s *Server) tryOnce(ctx context.Context, a *Attempt, suffix string, body []
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.Snap.BaseURL+suffix, bytes.NewReader(body))
 	if err != nil {
-		return usage{}, 0, nil, 0, err.Error()
+		return usage{}, 0, nil, 0, redactSecrets(err.Error(), a.Snap.Secret)
 	}
 	if a.Snap.Secret != "" {
 		req.Header.Set("Authorization", "Bearer "+a.Snap.Secret)
@@ -2990,18 +3216,23 @@ func (s *Server) tryOnce(ctx context.Context, a *Attempt, suffix string, body []
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := s.chat.Do(req)
 	if err != nil {
-		return usage{}, 0, nil, 0, err.Error()
+		return usage{}, 0, nil, 0, redactSecrets(err.Error(), a.Snap.Secret)
 	}
 	defer resp.Body.Close()
 	respBytes, rerr := io.ReadAll(io.LimitReader(resp.Body, (16<<20)+1))
 	if rerr != nil {
-		return usage{}, 0, nil, 0, "upstream read error: " + truncate(rerr.Error(), 160)
+		return usage{}, 0, nil, 0, "upstream read error: " + truncate(redactSecrets(rerr.Error(), a.Snap.Secret), 160)
 	}
 	if len(respBytes) > 16<<20 {
 		return usage{}, 0, nil, 0, "upstream response too large"
 	}
 	if resp.StatusCode != 200 {
-		return usage{}, resp.StatusCode, respBytes, rateLimitWaitSec(resp.Header, string(respBytes)), string(respBytes)
+		safe := redactSecretBytes(respBytes, a.Snap.Secret)
+		return usage{}, resp.StatusCode, safe, rateLimitWaitSec(resp.Header, string(respBytes)), string(safe)
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(respBytes, &obj); err != nil || obj == nil {
+		return usage{}, 502, nil, 0, "upstream returned invalid JSON"
 	}
 	return usageFromJSON(respBytes), 200, respBytes, 0, ""
 }
@@ -3032,10 +3263,13 @@ func (s *Server) recordChatEvent(start time.Time, canon string, auto string, sta
 
 func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request, rk *RouterKey, suffix string) {
 	start := time.Now()
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
-	r.Body.Close()
+	bodyBytes, err := readBody(r, maxV1BodyBytes)
 	if err != nil {
-		writeErr(w, 400, "could not read request body", "invalid_request")
+		if errors.Is(err, errBodyTooLarge) {
+			writeErr(w, 413, "request body too large", "request_too_large")
+		} else {
+			writeErr(w, 400, "could not read request body", "invalid_request")
+		}
 		return
 	}
 	var bodyMap map[string]json.RawMessage
@@ -3091,14 +3325,18 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request, rk *Rou
 				total++
 				upBytes := rebuildBody(bodyMap, a.RawModel)
 				attemptStart := time.Now()
-				done, u, failStatus, cooldown, errMsg, status := s.tryStream(w, r, a, suffix, upBytes, promptEst, start, nil)
+				done, u, failStatus, cooldown, errMsg, status, retryable := s.tryStream(w, r, a, suffix, upBytes, promptEst, start, nil)
 				if !done && (status == 400 || status == 422) && hasThinkingInjection(bodyMap, a.RawModel) {
 					upBytes = rebuildBodyPlain(bodyMap, a.RawModel)
 					attemptStart = time.Now()
-					done, u, failStatus, cooldown, errMsg, status = s.tryStream(w, r, a, suffix, upBytes, promptEst, start, nil)
+					done, u, failStatus, cooldown, errMsg, status, retryable = s.tryStream(w, r, a, suffix, upBytes, promptEst, start, nil)
 				}
 				lat := time.Since(attemptStart).Milliseconds()
 				if done {
+					if failStatus != "" {
+						s.recordChatEvent(start, canon, auto, "error", a, u, routerID)
+						return
+					}
 					s.store.RecordAttempt(a.Snap.ID, true, "", 0, lat, u.TotalTokens, "")
 					s.store.RecordThroughput(a.Snap.ID, a.RawModel, u.CompletionTokens, lat)
 					s.recordChatEvent(start, canon, auto, "ok", a, u, routerID)
@@ -3107,10 +3345,19 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request, rk *Rou
 				if r.Context().Err() != nil {
 					return // client canceled: never punish healthy keys
 				}
-				if failStatus != "" {
+				if auto != "" && status == 400 {
+					retryable = true
+				}
+				if retryable && failStatus != "" {
 					s.store.RecordAttempt(a.Snap.ID, false, failStatus, cooldown, lat, 0, errMsg)
 				}
 				lastErr, lastStatus = errMsg, status
+				if !retryable {
+					cur := *a
+					s.recordChatEvent(start, canon, auto, "error", &cur, usage{}, routerID)
+					writeRawJSON(w, status, []byte(errMsg))
+					return
+				}
 			}
 			if auto == "" || total >= maxAutoAttempts {
 				break
@@ -3136,6 +3383,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request, rk *Rou
 		var respMap map[string]json.RawMessage
 		if json.Unmarshal(respBytes, &respMap) == nil {
 			if respMap == nil {
+				s.recordChatEvent(start, canon, auto, "error", nil, usage{}, routerID)
 				writeErr(w, 502, "upstream returned an invalid JSON object", "all_providers_failed")
 				return
 			}
@@ -3161,10 +3409,8 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request, rk *Rou
 	if fail.passthrough {
 		a := fail.attempt
 		s.recordChatEvent(start, canon, auto, "error", &a, usage{}, routerID)
-		// Pass the upstream error through untouched.
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(fail.status)
-		_, _ = w.Write(fail.body)
+		// Pass the sanitized upstream error through untouched.
+		writeRawJSON(w, fail.status, fail.body)
 		return
 	}
 	s.recordChatEvent(start, canon, auto, "error", nil, usage{}, routerID)
@@ -3182,6 +3428,7 @@ func (s *Server) chatCompletions(w http.ResponseWriter, r *http.Request, rk *Rou
 type streamSink interface {
 	io.Writer
 	finish()
+	failed() bool
 	Usage() usage
 }
 
@@ -3197,6 +3444,7 @@ type streamCapture struct {
 	pending    []byte
 	usage      usage
 	contentLen int64
+	failedFlag bool
 }
 
 func newStreamCapture(w http.ResponseWriter, fl http.Flusher, promptEst int64) *streamCapture {
@@ -3237,12 +3485,20 @@ func (c *streamCapture) processLine(line []byte) {
 		return
 	}
 	var chunk struct {
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
 		Usage   *usage `json:"usage"`
 		Choices []struct {
 			Delta struct {
 				Content          json.RawMessage `json:"content"`
 				ReasoningContent string          `json:"reasoning_content"`
 				Reasoning        string          `json:"reasoning"`
+				ToolCalls        []struct {
+					Function struct {
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
 			} `json:"delta"`
 			Text string `json:"text"`
 		} `json:"choices"`
@@ -3250,40 +3506,34 @@ func (c *streamCapture) processLine(line []byte) {
 	if json.Unmarshal([]byte(s), &chunk) != nil {
 		return
 	}
-	if chunk.Usage != nil && chunk.Usage.TotalTokens > 0 {
-		c.usage = *chunk.Usage
+	if chunk.Error != nil {
+		c.failedFlag = true
+		return
 	}
+	mergeUsage(&c.usage, chunk.Usage)
 	for _, ch := range chunk.Choices {
 		c.contentLen += int64(rawContentLen(ch.Delta.Content) + len(ch.Delta.ReasoningContent) + len(ch.Delta.Reasoning) + len(ch.Text))
+		for _, tc := range ch.Delta.ToolCalls {
+			c.contentLen += int64(len(tc.Function.Arguments))
+		}
 	}
 }
 
-func (c *streamCapture) finish() {}
+func (c *streamCapture) finish()      {}
+func (c *streamCapture) failed() bool { return c.failedFlag }
 
 func (c *streamCapture) Usage() usage {
-	u := c.usage
-	if u.TotalTokens == 0 {
-		u.PromptTokens = c.promptEst
-		u.CompletionTokens = (c.contentLen + 3) / 4
-		u.TotalTokens = u.PromptTokens + u.CompletionTokens
-	} else if u.PromptTokens == 0 {
-		u.PromptTokens = c.promptEst
-		u.CompletionTokens = u.TotalTokens - u.PromptTokens
-		if u.CompletionTokens < 0 {
-			u.CompletionTokens = 0
-		}
-	}
-	return u
+	return normalizeUsage(c.usage, c.promptEst, (c.contentLen+3)/4)
 }
 
 // tryStream returns done=true only once a 200 response has been committed and
 // streamed to the client; there is no failover after that point.
-func (s *Server) tryStream(w http.ResponseWriter, r *http.Request, a *Attempt, suffix string, body []byte, promptEst int64, start time.Time, factory streamWriterFactory) (bool, usage, string, int64, string, int) {
+func (s *Server) tryStream(w http.ResponseWriter, r *http.Request, a *Attempt, suffix string, body []byte, promptEst int64, start time.Time, factory streamWriterFactory) (bool, usage, string, int64, string, int, bool) {
 	s.store.BeginAttempt(a.Snap.ID, a.Canonical)
 	defer s.store.EndAttempt(a.Snap.ID, a.Canonical)
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, a.Snap.BaseURL+suffix, bytes.NewReader(body))
 	if err != nil {
-		return false, usage{}, "error", 0, err.Error(), 0
+		return false, usage{}, "error", 0, redactSecrets(err.Error(), a.Snap.Secret), 0, true
 	}
 	if a.Snap.Secret != "" {
 		req.Header.Set("Authorization", "Bearer "+a.Snap.Secret)
@@ -3292,28 +3542,32 @@ func (s *Server) tryStream(w http.ResponseWriter, r *http.Request, a *Attempt, s
 	req.Header.Set("Accept", "text/event-stream")
 	resp, err := s.stream.Do(req)
 	if err != nil {
-		return false, usage{}, "error", 0, err.Error(), 0
+		return false, usage{}, "error", 0, redactSecrets(err.Error(), a.Snap.Secret), 0, true
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		if retryHintApplies(resp.StatusCode, string(b)) {
+		safe := redactSecretBytes(b, a.Snap.Secret)
+		waitSec := rateLimitWaitSec(resp.Header, string(b))
+		if retryHintApplies(resp.StatusCode, string(safe)) && !(resp.StatusCode == 429 && waitSec > 0) {
 			// Busy model ("please retry"): mark ok + slowest; empty failStatus
 			// tells callers to skip RecordAttempt so the key stays healthy, and
 			// the caller fails over to the next provider/model.
 			s.store.RecordModelRetry(a.Snap.ID, a.RawModel)
-			return false, usage{}, "", 0, string(b), resp.StatusCode
+			return false, usage{}, "", 0, string(safe), resp.StatusCode, true
 		}
-		if modelScopedFailure(resp.StatusCode, string(b)) {
+		if modelScopedFailure(resp.StatusCode, string(safe)) {
 			// Model rejected on this key: mark unavailable, keep the key
 			// healthy (empty failStatus skips RecordAttempt) and fail over.
-			s.store.RecordModelCheck(a.Snap.ID, a.RawModel, "unavailable", truncate(extractErrorMessage(b), 200))
-			return false, usage{}, "", 0, string(b), resp.StatusCode
+			s.store.RecordModelCheck(a.Snap.ID, a.RawModel, "unavailable", extractErrorMessage(safe))
+			return false, usage{}, "", 0, string(safe), resp.StatusCode, true
 		}
-		st, cd, _ := classify(resp.StatusCode, string(b), rateLimitWaitSec(resp.Header, string(b)))
-		return false, usage{}, st, cd, string(b), resp.StatusCode
+		st, cd, retryable := classify(resp.StatusCode, string(safe), waitSec)
+		if resp.StatusCode == 400 || resp.StatusCode == 422 {
+			st = "" // client errors must not poison a healthy key
+		}
+		return false, usage{}, st, cd, string(safe), resp.StatusCode, retryable
 	}
-	s.store.RecordModelCheck(a.Snap.ID, a.RawModel, "ok", "")
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Model-Router-Actual-Model", a.Canonical)
@@ -3327,7 +3581,13 @@ func (s *Server) tryStream(w http.ResponseWriter, r *http.Request, a *Attempt, s
 	} else {
 		sink = newStreamCapture(w, fl, promptEst)
 	}
-	_, _ = io.CopyBuffer(sink, resp.Body, make([]byte, 8192))
+	if _, copyErr := io.CopyBuffer(sink, resp.Body, make([]byte, 8192)); copyErr != nil {
+		return true, sink.Usage(), "error", 0, "stream interrupted: " + truncate(redactSecrets(copyErr.Error(), a.Snap.Secret), 160), 200, false
+	}
 	sink.finish()
-	return true, sink.Usage(), "", 0, "", 200
+	if sink.failed() {
+		return true, sink.Usage(), "error", 0, "upstream stream error", 200, false
+	}
+	s.store.RecordModelCheck(a.Snap.ID, a.RawModel, "ok", "")
+	return true, sink.Usage(), "", 0, "", 200, true
 }

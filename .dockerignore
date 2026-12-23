@@ -2,8 +2,11 @@
 .gitignore
 .planning
 .playwright-mcp
+.env
+.env.*
 data
 opencode.json
+main_test.go
 *.key
 *.pem
 *.tmp

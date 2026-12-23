@@ -1,4 +1,7 @@
 # Local runtime state, secrets, and credentials
+/.env
+/.env.*
+!/.env.example
 /data/
 /opencode.json
 *.tmp

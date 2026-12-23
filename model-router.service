@@ -2,13 +2,13 @@
 Description=Model Router
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=0
+StartLimitIntervalSec=5m
+StartLimitBurst=10
 
 [Service]
 Type=simple
 User=modelrouter
 Group=modelrouter
-WorkingDirectory=/opt/model-router
 Environment=DATA_DIR=/var/lib/model-router
 Environment=HOST=127.0.0.1
 Environment=PORT=8471
@@ -28,9 +28,14 @@ ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictNamespaces=true
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 CapabilityBoundingSet=
 LockPersonality=true
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelLogs=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
 
 [Install]
 WantedBy=multi-user.target

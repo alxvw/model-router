@@ -6,6 +6,7 @@
 <title>Model Router</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
+body[data-role="operator"] .write-only{display:none!important}
 :root{
   color-scheme:light;
   --paper:#f2eee4; --paper-raised:#faf7ef; --paper-sunk:#e9e4d7;
@@ -511,7 +512,7 @@ try {
 })();
 </script>
 </head>
-<body>
+<body data-role="operator">
 <a class="skip" href="#main">Skip to content</a>
 <header class="masthead" id="masthead">
   <div class="mast-glass" id="mastGlass">
@@ -529,7 +530,7 @@ try {
     <button type="button" class="tab" data-view="dashboard" aria-current="page">Dashboard</button>
     <button type="button" class="tab" data-view="providers">Provider keys</button>
     <button type="button" class="tab" data-view="router-keys">Router keys</button>
-    <button type="button" class="tab" data-view="accounts" id="navAccounts">Accounts</button>
+    <button type="button" class="tab" data-view="accounts" id="navAccounts" hidden>Accounts</button>
     <button type="button" class="tab" data-view="models">Models</button>
     <button type="button" class="tab" data-view="requests">Requests</button>
     <button type="button" class="tab" data-view="playground">Playground</button>
@@ -652,7 +653,7 @@ try {
     <div class="view-head">
       <div>
         <h1 id="hRouterKeys">Router keys</h1>
-        <p class="lede">One key for every client. While no router key exists the API is open in local mode.</p>
+        <p class="lede">One key for every client. Until a router key exists, API requests are rejected unless ALLOW_OPEN_V1=1 is explicitly enabled.</p>
       </div>
     </div>
     <div class="key-banner" id="createdNotice" hidden role="status" aria-live="polite">
@@ -1738,7 +1739,7 @@ function updateVerifyPoll(keys) {
 
 function renderRouters(keys) {
   const el = $("rkList");
-  if (!keys.length) { el.innerHTML = `<p class="empty">None yet. The API stays open until you create one.</p>`; return; }
+  if (!keys.length) { el.innerHTML = `<p class="empty">None yet. API requests are rejected until you create one.</p>`; return; }
   el.innerHTML = `<div class="table-wrap"><table><caption class="sr-only">Active router keys</caption><thead><tr><th scope="col">Label and prefix</th><th scope="col">Status</th><th scope="col">Tokens</th><th scope="col">Requests</th><th scope="col">Created</th><th scope="col">Actions</th></tr></thead><tbody>` +
     keys.map((k) => `<tr>
       <td><b>${esc(k.label)}</b><span class="sub mono">${esc(k.key_prefix)}…</span></td>
@@ -1841,7 +1842,7 @@ function renderModels(models) {
     { value: "model-router", label: "model-router (auto)" },
     { value: "model-router-free", label: "model-router-free (auto)" },
     { value: "model-router-uncensored", label: "model-router-uncensored (auto)" },
-    ...models.filter((m) => !m.hidden).map((m) => ({ value: m.display_id, label: m.display_id, hint: modelProviderNames(m).join(", ") })),
+    ...models.filter((m) => !m.hidden).map((m) => ({ value: m.canonical, label: m.display_id, hint: modelProviderNames(m).join(", ") })),
   ];
   playModelCtrl.setOptions(opts, prev && opts.some((o) => o.value === prev) ? prev : "model-router");
   const el = $("modelList");
@@ -2021,6 +2022,7 @@ async function loadMe() {
         : esc(me.username) + ' <span class="tag neutral">' + esc(me.role) + '</span>');
     }
     const isAdmin = me.role === "admin";
+    document.body.dataset.role = isAdmin ? "admin" : "operator";
     $("navAccounts").hidden = !isAdmin;
     $("settingsConfigBlock").hidden = !isAdmin;
     $("settingsAdminOnly").hidden = isAdmin;
@@ -2045,7 +2047,13 @@ async function loadRouters() {
 async function loadModels() {
   let models;
   try { models = await api("/api/models"); } catch (e) { console.error(e); return; }
-  try { benchJob = await api("/api/models/benchmark"); } catch (e) { benchJob = { running: false }; }
+  try {
+    benchJob = await api("/api/models/benchmark");
+  } catch (e) {
+    // Keep the previous running state and retry instead of showing a false finish.
+    if (benchJob && benchJob.running && !benchPoll) benchPoll = setTimeout(() => { benchPoll = 0; loadModels(); }, 3000);
+    return;
+  }
   if (!benchJob || !benchJob.running) benchJob = { running: false, total: benchJob?.total || 0, done: benchJob?.done || 0, failed: benchJob?.failed || 0 };
   const mSig = JSON.stringify(models);
   const busy = !!benchJob.running;
@@ -2359,7 +2367,11 @@ $("benchAllBtn").addEventListener("click", async () => {
   } catch (err) { toast(err.message, "error"); }
   btn.disabled = !!(benchJob && benchJob.running);
 });
-$("reqSearch").addEventListener("input", renderRequests);
+let reqFilterTimer = 0;
+$("reqSearch").addEventListener("input", () => {
+  clearTimeout(reqFilterTimer);
+  reqFilterTimer = setTimeout(renderRequests, 150);
+});
 $("refreshRequests").addEventListener("click", loadRequests);
 $("viewAllRequests").addEventListener("click", () => show("requests", true));
 
@@ -2405,6 +2417,7 @@ $("exportConfigBtn").addEventListener("click", async () => {
   btn.disabled = true;
   try {
     const r = await post("/api/config/export", { password: pw });
+    if (!r || typeof r.filename !== "string" || !r.filename || typeof r.data !== "string" || !r.data) throw new Error("Server returned an invalid backup response.");
     downloadConfigFile(r.filename, r.data);
     toast("Encrypted configuration backup downloaded.");
   } catch (err) { toast(err.message, "error"); }
@@ -2435,8 +2448,10 @@ $("importConfigFile").addEventListener("change", async () => {
     await post("/api/config/import", { password: pw, data: text });
     toast("Configuration imported. Reloading…");
     setTimeout(() => location.reload(), 600);
-  } catch (err) { toast(err.message, "error"); }
-  btn.disabled = false;
+  } catch (err) {
+    toast(err.message, "error");
+    btn.disabled = false;
+  }
 });
 $("settingsThemeBtn").addEventListener("click", openThemePicker);
 
@@ -2447,7 +2462,7 @@ $("playSend").addEventListener("click", async () => {
   if (playThinkingCtrl.value) body.thinking_mode = playThinkingCtrl.value;
   const headers = { "Content-Type": "application/json" };
   try {
-    const r = await fetch("/api/playground/chat", { method: "POST", headers, body: JSON.stringify(body) });
+    const r = await fetch("/api/playground/chat", { method: "POST", headers, body: JSON.stringify(body), credentials: "same-origin" });
     if (r.status === 401) { location.assign("/login"); return; }
     const text = await r.text();
     let j = null; try { j = JSON.parse(text); } catch (e) {}
@@ -2457,7 +2472,7 @@ $("playSend").addEventListener("click", async () => {
       : (j ? JSON.stringify(j, null, 2) : text);
     loadStats();
   } catch (err) { meta.textContent = "Request failed"; out.textContent = String(err.message || err); }
-  btn.disabled = false;
+  finally { btn.disabled = false; }
 });
 
 $("themeBtn").addEventListener("click", openThemePicker);
@@ -2594,6 +2609,7 @@ const playThinkingCtrl = createHSelect($("playThinking"), {
   options: [
     { value: "", label: "Off" },
     { value: "low", label: "Low" },
+    { value: "medium", label: "Medium" },
     { value: "high", label: "High" },
     { value: "max", label: "Max" },
   ],
@@ -2640,7 +2656,7 @@ $("uiDialog").addEventListener("click", (e) => { if (e.target === e.currentTarge
 $("uiDialogInput").addEventListener("keydown", (e) => {
   if (e.key === "Enter") { e.preventDefault(); $("uiDialogOk").click(); }
 });
-loadProviders().then(loadAll);
+loadProviders().catch((e) => console.error(e)).finally(() => loadAll());
 setInterval(() => { if (document.visibilityState === "visible") loadAll(); }, 15000);
 if (window.ResizeObserver) new ResizeObserver(() => { if (lastStats) drawDays(lastStats.by_day || []); }).observe($("chartDays"));
 </script>

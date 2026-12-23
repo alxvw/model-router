@@ -2,8 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -14,10 +14,13 @@ import (
 // provider flagged system_one), with the same failover/accounting as chat.
 func (s *Server) systemOne(w http.ResponseWriter, r *http.Request, rk *RouterKey) {
 	start := time.Now()
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
-	r.Body.Close()
+	bodyBytes, err := readBody(r, maxV1BodyBytes)
 	if err != nil {
-		writeSystemOneErr(w, 400, "could not read request body")
+		if errors.Is(err, errBodyTooLarge) {
+			writeSystemOneErr(w, 413, "request body too large")
+		} else {
+			writeSystemOneErr(w, 400, "could not read request body")
+		}
 		return
 	}
 	var probe struct {
@@ -101,7 +104,7 @@ func (s *Server) systemOne(w http.ResponseWriter, r *http.Request, rk *RouterKey
 			record("ok", actual, a, u)
 			return
 		}
-		if retryHintApplies(status, errMsg) {
+		if retryHintApplies(status, errMsg) && !(status == 429 && retryAfter > 0) {
 			// Busy upstream ("please retry"): no key cooldown, just try next key.
 			lastErr, lastStatus = errMsg, status
 			continue
@@ -110,13 +113,13 @@ func (s *Server) systemOne(w http.ResponseWriter, r *http.Request, rk *RouterKey
 		if status == 0 {
 			failStatus, cooldown, retryable = "error", 0, true
 		}
-		s.store.RecordAttempt(a.Snap.ID, false, failStatus, cooldown, lat, 0, errMsg)
+		if retryable && status != 400 && status != 422 {
+			s.store.RecordAttempt(a.Snap.ID, false, failStatus, cooldown, lat, 0, errMsg)
+		}
 		lastErr, lastStatus = errMsg, status
 		if !retryable {
 			record("error", "", a, usage{})
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(status)
-			_, _ = w.Write(respBytes)
+			writeRawJSON(w, status, respBytes)
 			return
 		}
 	}

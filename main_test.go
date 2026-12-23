@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -148,6 +149,10 @@ func fakeUpstream(t *testing.T) *httptest.Server {
 				models = []string{"paid-x", "free-y:free"}
 			case "wow-secret":
 				models = []string{"gpt-4o-mini", "claude-opus-4"}
+			case "echokey-secret":
+				models = []string{"echo-model"}
+			case "streamerr-secret":
+				models = []string{"gpt-4o-mini"}
 			}
 			data := make([]map[string]any, 0, len(models))
 			for _, m := range models {
@@ -177,12 +182,17 @@ func fakeUpstream(t *testing.T) *httptest.Server {
 				_, _ = w.Write([]byte(`{"error":{"message":"bad request"}}`))
 				return
 			}
+			if key == "echokey-secret" {
+				w.WriteHeader(400)
+				_, _ = fmt.Fprintf(w, `{"error":{"message":"bad auth for %s"}}`, key)
+				return
+			}
 			if key == "fail500-secret" {
 				w.WriteHeader(500)
 				_, _ = w.Write([]byte(`{"error":{"message":"upstream boom"}}`))
 				return
 			}
-			if !(strings.HasPrefix(key, "good") || key == "key2-secret" || key == "key3-secret" || key == "nousage-secret" || key == "trial-secret" || key == "scoped-secret" || key == "trial402-secret" || key == "longtrial-secret" || key == "collide-secret" || key == "rl-secret" || key == "rl-long-secret") {
+			if !(strings.HasPrefix(key, "good") || key == "key2-secret" || key == "key3-secret" || key == "nousage-secret" || key == "trial-secret" || key == "scoped-secret" || key == "trial402-secret" || key == "longtrial-secret" || key == "collide-secret" || key == "rl-secret" || key == "rl-long-secret" || key == "streamerr-secret") {
 				w.WriteHeader(401)
 				_, _ = w.Write([]byte(`{"error":{"message":"bad key"}}`))
 				return
@@ -233,6 +243,10 @@ func fakeUpstream(t *testing.T) *httptest.Server {
 			hasTools := len(req.Tools) > 0
 			if req.Stream {
 				w.Header().Set("Content-Type", "text/event-stream")
+				if key == "streamerr-secret" {
+					_, _ = w.Write([]byte("data: {\"error\":{\"message\":\"mid-stream boom\"}}\n\n"))
+					return
+				}
 				chunk := func(delta map[string]any, finish any, usage map[string]any) {
 					c := map[string]any{"id": "chatcmpl-test", "object": "chat.completion.chunk", "model": req.Model,
 						"choices": []map[string]any{{"index": 0, "delta": delta, "finish_reason": finish}}}
@@ -5744,5 +5758,227 @@ func TestFavicon(t *testing.T) {
 	if !strings.Contains(string(uiHTML), `<link rel="icon" type="image/svg+xml" href="/favicon.svg">`) ||
 		!strings.Contains(string(loginHTML), `<link rel="icon" type="image/svg+xml" href="/favicon.svg">`) {
 		t.Fatal("pages missing favicon link")
+	}
+}
+
+func TestRequestHelpers(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("12345"))
+	if _, err := readBody(req, 4); err == nil {
+		t.Fatal("readBody accepted oversized body")
+	}
+	req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader("1234"))
+	if b, err := readBody(req, 4); err != nil || string(b) != "1234" {
+		t.Fatalf("readBody exact limit = %q, %v", b, err)
+	}
+	var v map[string]int
+	req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"a":1}{"b":2}`))
+	if err := decodeBody(req, &v); err == nil {
+		t.Fatal("decodeBody accepted trailing JSON")
+	}
+	req = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"a":2}`))
+	if err := decodeBody(req, &v); err != nil || v["a"] != 2 {
+		t.Fatalf("decodeBody valid = %v, %v", v, err)
+	}
+}
+
+func TestProviderErrorRedactionAndNoKeyPenalty(t *testing.T) {
+	fake := fakeUpstream(t)
+	srv, store, ts := setup(t)
+	k := addKey(t, srv, store, "echokey", "echokey-secret", fake.URL)
+	payload := `{"model":"echo-model","messages":[{"role":"user","content":"hi"}]}`
+	code, hdr, body := doReq(t, http.MethodPost, ts.URL+"/v1/chat/completions", payload, nil, "", "")
+	if code != 400 || !strings.Contains(body, "[redacted]") || strings.Contains(body, "echokey-secret") {
+		t.Fatalf("non-stream redaction = %d %v %q", code, hdr, body)
+	}
+	code, _, body = doReq(t, http.MethodPost, ts.URL+"/v1/chat/completions",
+		`{"model":"echo-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`, nil, "", "")
+	if code != 400 || !strings.Contains(body, "[redacted]") || strings.Contains(body, "echokey-secret") {
+		t.Fatalf("stream 400 passthrough = %d %q", code, body)
+	}
+	for _, uk := range store.UpstreamList() {
+		if uk.ID == k.ID && (uk.Status != "ok" || uk.Failures != 0) {
+			t.Fatalf("client 400 poisoned key: status=%q failures=%d", uk.Status, uk.Failures)
+		}
+	}
+}
+
+func TestUpstreamStreamErrorNotRecordedOK(t *testing.T) {
+	fake := fakeUpstream(t)
+	srv, store, ts := setup(t)
+	addKey(t, srv, store, "streamerr", "streamerr-secret", fake.URL)
+	anth := map[string]string{"anthropic-version": "2023-06-01"}
+	code, _, body := doReq(t, http.MethodPost, ts.URL+"/v1/messages",
+		`{"model":"gpt-4o-mini","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, anth, "", "")
+	if code != 200 || !strings.Contains(body, "event: error") || strings.Contains(body, "event: message_stop") {
+		t.Fatalf("anthropic stream error = %d %q", code, body)
+	}
+	st := store.Stats()
+	if len(st.Recent) != 1 || st.Recent[0].Status != "error" || st.Errors != 1 {
+		t.Fatalf("stream error stats = %+v", st)
+	}
+	code, _, body = doReq(t, http.MethodPost, ts.URL+"/v1/chat/completions",
+		`{"model":"gpt-4o-mini","stream":true,"messages":[{"role":"user","content":"hi"}]}`, nil, "", "")
+	if code != 200 || !strings.Contains(body, `"error"`) {
+		t.Fatalf("raw stream error = %d %q", code, body)
+	}
+	st = store.Stats()
+	if len(st.Recent) != 2 || st.Recent[0].Status != "error" || st.Errors != 2 {
+		t.Fatalf("raw stream error stats = %+v", st)
+	}
+}
+
+func TestProbeCooldownAndAvailability(t *testing.T) {
+	store, _, _ := tempStore(t)
+	k, err := store.AddUpstream("cool", "openrouter", "cool-secret", "https://example.invalid/v1", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.NoteRateLimit(k.ID, 3600, "rate limited")
+	now := time.Now().Unix()
+	store.mu.RLock()
+	var np, cd int64
+	for _, uk := range store.data.Upstream {
+		if uk.ID == k.ID {
+			np, cd = uk.NextProbe, uk.CooldownUntil
+		}
+	}
+	store.mu.RUnlock()
+	if cd <= now || np < cd {
+		t.Fatalf("rate-limit schedule next=%d cooldown=%d", np, cd)
+	}
+	store.mu.Lock()
+	for _, uk := range store.data.Upstream {
+		if uk.ID == k.ID {
+			uk.CooldownUntil = now + 3600
+			uk.NextProbe = now - 10
+		}
+	}
+	store.mu.Unlock()
+	srv := NewServer(Config{Host: "127.0.0.1", Port: "8471", UpstreamTimeout: time.Second, ProbeTimeout: time.Second}, store)
+	srv.probeDueUnavailable()
+	store.mu.RLock()
+	for _, uk := range store.data.Upstream {
+		if uk.ID == k.ID && uk.NextProbe >= now {
+			t.Fatalf("probeDueUnavailable claimed an actively cooling key: next=%d", uk.NextProbe)
+		}
+	}
+	store.mu.RUnlock()
+	store.mu.Lock()
+	for _, uk := range store.data.Upstream {
+		if uk.ID == k.ID {
+			uk.CooldownUntil = 0
+		}
+	}
+	store.mu.Unlock()
+	snap, _ := store.upstreamByID(k.ID)
+	if snapAvailable(snap, now) {
+		t.Fatal("down key reported available")
+	}
+	for _, uk := range store.UpstreamList() {
+		if uk.ID == k.ID && (keyAvailable(uk, now) || !keyTryable(uk, now)) {
+			t.Fatalf("availability mismatch: available=%v tryable=%v", keyAvailable(uk, now), keyTryable(uk, now))
+		}
+	}
+	store.RecordAttempt(k.ID, false, "error", 120, 0, 0, "boom")
+	store.mu.RLock()
+	for _, uk := range store.data.Upstream {
+		if uk.ID == k.ID && uk.NextProbe < uk.CooldownUntil {
+			t.Fatalf("failure schedule next=%d before cooldown=%d", uk.NextProbe, uk.CooldownUntil)
+		}
+	}
+	store.mu.RUnlock()
+}
+
+func TestStoreLegacyNullsAndCorruptV2Rows(t *testing.T) {
+	master := make([]byte, 32)
+	path := filepath.Join(t.TempDir(), "data.json")
+	legacy := `{"version":1,"upstream_keys":[null,{"id":"k1","provider":"openrouter","secret":"k1-secret","enabled":true}],"router_keys":[null],"accounts":[null],"custom_providers":[null],"events":[null],"sessions":[null]}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := LoadStore(path, master)
+	if err != nil {
+		t.Fatalf("load null legacy: %v", err)
+	}
+	if len(st.data.Upstream) != 1 || len(st.data.Routers) != 0 || len(st.data.Accounts) != 0 || len(st.data.Events) != 0 {
+		t.Fatalf("null cleanup = %+v", st.data)
+	}
+	if list := st.UpstreamList(); len(list) != 1 || list[0].ID != "k1" {
+		t.Fatalf("null cleanup list = %+v", list)
+	}
+	if _, err := decodeStoreV2(&storeFileV2{V: 2, U: [][]any{{json.Number("0")}}}); err == nil {
+		t.Fatal("short v2 row accepted")
+	}
+	if _, err := decodeStoreV2(&storeFileV2{V: 2, S: []string{""}, H: []uint32{^uint32(0)}}); err == nil {
+		t.Fatal("out-of-range hidden ref accepted")
+	}
+	// UpstreamList snapshots must not alias live model maps.
+	store, _, _ := tempStore(t)
+	k, _ := store.AddUpstream("copy", "openrouter", "copy-secret", "", 0, 0)
+	store.RecordThroughput(k.ID, "m1", 10, 100)
+	list := store.UpstreamList()
+	list[0].ModelTPS["m1"] = 999
+	store.mu.RLock()
+	got := store.data.Upstream[0].ModelTPS["m1"]
+	store.mu.RUnlock()
+	if got == 999 {
+		t.Fatal("UpstreamList aliased ModelTPS map")
+	}
+}
+
+func TestSSRFBlockedRanges(t *testing.T) {
+	blocked := []string{"127.0.0.1", "10.0.0.1", "169.254.169.254", "100.64.0.1", "240.0.0.1", "255.255.255.255",
+		"192.0.0.1", "192.0.2.1", "198.18.0.1", "198.51.100.1", "203.0.113.1", "::1", "fc00::1", "fe80::1"}
+	for _, raw := range blocked {
+		if !blockedPublicIP(net.ParseIP(raw)) {
+			t.Errorf("blockedPublicIP(%s) = false", raw)
+		}
+	}
+	for _, raw := range []string{"8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"} {
+		if blockedPublicIP(net.ParseIP(raw)) {
+			t.Errorf("blockedPublicIP(%s) = true", raw)
+		}
+	}
+}
+
+func TestUsageAndRetryHints(t *testing.T) {
+	if u := normalizeUsage(usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15}, 99, 99); u.TotalTokens != 15 || u.PromptTokens != 10 || u.CompletionTokens != 5 {
+		t.Fatalf("full usage changed: %+v", u)
+	}
+	if u := normalizeUsage(usage{TotalTokens: 20}, 5, 99); u.PromptTokens != 5 || u.CompletionTokens != 15 || u.TotalTokens != 20 {
+		t.Fatalf("total-only usage = %+v", u)
+	}
+	if u := normalizeUsage(usage{PromptTokens: 7, CompletionTokens: -2}, 5, 4); u.PromptTokens != 7 || u.CompletionTokens != 4 || u.TotalTokens != 11 {
+		t.Fatalf("partial usage = %+v", u)
+	}
+	if d := parseRetryHint("Rate limit reached, please retry in 1 min, 30 s."); d != 90*time.Second {
+		t.Fatalf("comma retry hint = %v", d)
+	}
+	if d := parseRetryHint("Please try in organization; next request in 30 s."); d != 30*time.Second {
+		t.Fatalf("second retry hint = %v", d)
+	}
+	if CanonicalModel("model (2/3)") != "model" || CanonicalModel("model (beta)") == "model" {
+		t.Fatalf("availability suffix handling = %q / %q", CanonicalModel("model (2/3)"), CanonicalModel("model (beta)"))
+	}
+}
+
+func TestSessionCapAndEviction(t *testing.T) {
+	store, _, _ := tempStore(t)
+	p := &principal{Username: "cap", Role: "operator"}
+	exp := time.Now().Add(time.Hour).Unix()
+	for i := 0; i < maxSessions+5; i++ {
+		store.AddSession(fmt.Sprintf("hash-%03d", i), p, exp)
+	}
+	if _, ok := store.SessionByHash("hash-000", time.Now().Unix()); ok {
+		t.Fatal("oldest session was not evicted")
+	}
+	if _, ok := store.SessionByHash(fmt.Sprintf("hash-%03d", maxSessions+4), time.Now().Unix()); !ok {
+		t.Fatal("newest session missing")
+	}
+	store.mu.RLock()
+	n := len(store.data.Sessions)
+	store.mu.RUnlock()
+	if n != maxSessions {
+		t.Fatalf("session count = %d, want %d", n, maxSessions)
 	}
 }

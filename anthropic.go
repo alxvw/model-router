@@ -3,8 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -410,10 +410,13 @@ func openAIToAnthropic(body []byte, displayModel string, stopSeqs []string) map[
 
 func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request, rk *RouterKey) {
 	start := time.Now()
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
-	r.Body.Close()
+	bodyBytes, err := readBody(r, maxV1BodyBytes)
 	if err != nil {
-		writeAnthropicErr(w, 400, "could not read request body")
+		if errors.Is(err, errBodyTooLarge) {
+			writeAnthropicErr(w, 413, "request body too large")
+		} else {
+			writeAnthropicErr(w, 400, "could not read request body")
+		}
 		return
 	}
 	var req anthropicRequest
@@ -458,7 +461,7 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request, rk *R
 		if fail.passthrough {
 			a := fail.attempt
 			s.recordChatEvent(start, canon, auto, "error", &a, usage{}, routerID)
-			writeAnthropicErr(w, fail.status, extractErrorMessage(fail.body))
+			writeAnthropicErr(w, fail.status, truncate(extractErrorMessage(fail.body), 1000))
 			return
 		}
 		s.recordChatEvent(start, canon, auto, "error", nil, usage{}, routerID)
@@ -483,10 +486,13 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request, rk *R
 }
 
 func (s *Server) anthropicCountTokens(w http.ResponseWriter, r *http.Request) {
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
-	r.Body.Close()
+	bodyBytes, err := readBody(r, maxV1BodyBytes)
 	if err != nil {
-		writeAnthropicErr(w, 400, "could not read request body")
+		if errors.Is(err, errBodyTooLarge) {
+			writeAnthropicErr(w, 413, "request body too large")
+		} else {
+			writeAnthropicErr(w, 400, "could not read request body")
+		}
 		return
 	}
 	var req anthropicRequest
@@ -528,14 +534,18 @@ func (s *Server) anthropicStream(w http.ResponseWriter, r *http.Request, bodyMap
 				return wr
 			}
 			attemptStart := time.Now()
-			done, u, failStatus, cooldown, errMsg, status := s.tryStream(w, r, a, "/chat/completions", upBytes, promptEst, start, factory)
+			done, u, failStatus, cooldown, errMsg, status, retryable := s.tryStream(w, r, a, "/chat/completions", upBytes, promptEst, start, factory)
 			if !done && (status == 400 || status == 422) && hasThinkingInjection(bodyMap, a.RawModel) {
 				upBytes = rebuildBodyPlain(bodyMap, a.RawModel)
 				attemptStart = time.Now()
-				done, u, failStatus, cooldown, errMsg, status = s.tryStream(w, r, a, "/chat/completions", upBytes, promptEst, start, factory)
+				done, u, failStatus, cooldown, errMsg, status, retryable = s.tryStream(w, r, a, "/chat/completions", upBytes, promptEst, start, factory)
 			}
 			lat := time.Since(attemptStart).Milliseconds()
 			if done {
+				if failStatus != "" {
+					s.recordChatEvent(start, canon, auto, "error", a, u, routerID)
+					return
+				}
 				s.store.RecordAttempt(a.Snap.ID, true, "", 0, lat, u.TotalTokens, "")
 				s.store.RecordThroughput(a.Snap.ID, a.RawModel, u.CompletionTokens, lat)
 				s.recordChatEvent(start, canon, auto, "ok", a, u, routerID)
@@ -544,10 +554,19 @@ func (s *Server) anthropicStream(w http.ResponseWriter, r *http.Request, bodyMap
 			if r.Context().Err() != nil {
 				return // client canceled: never punish healthy keys
 			}
-			if failStatus != "" {
+			if auto != "" && status == 400 {
+				retryable = true
+			}
+			if retryable && failStatus != "" {
 				s.store.RecordAttempt(a.Snap.ID, false, failStatus, cooldown, lat, 0, errMsg)
 			}
 			lastErr, lastStatus = errMsg, status
+			if !retryable {
+				cur := *a
+				s.recordChatEvent(start, canon, auto, "error", &cur, usage{}, routerID)
+				writeAnthropicErr(w, status, extractErrorMessage([]byte(errMsg)))
+				return
+			}
 		}
 		if auto == "" || total >= maxAutoAttempts {
 			break
@@ -577,6 +596,7 @@ type anthropicStreamWriter struct {
 	started      bool
 	finished     bool
 	dead         bool
+	err          error
 	nextBlock    int
 	openIndex    int
 	openKind     string      // "", "text", "tool:<tool_call_index>"
@@ -592,9 +612,15 @@ func newAnthropicStreamWriter(w http.ResponseWriter, fl http.Flusher, model stri
 }
 
 func (wr *anthropicStreamWriter) event(name string, payload map[string]any) {
+	if wr.dead || wr.err != nil {
+		return
+	}
 	payload["type"] = name
 	b, _ := json.Marshal(payload)
-	_, _ = fmt.Fprintf(wr.w, "event: %s\ndata: %s\n\n", name, b)
+	if _, err := fmt.Fprintf(wr.w, "event: %s\ndata: %s\n\n", name, b); err != nil {
+		wr.err, wr.dead = err, true
+		return
+	}
 	if wr.fl != nil {
 		wr.fl.Flush()
 	}
@@ -656,6 +682,9 @@ func (wr *anthropicStreamWriter) ensureToolBlock(callIndex int, id, name string)
 }
 
 func (wr *anthropicStreamWriter) Write(p []byte) (int, error) {
+	if wr.err != nil {
+		return 0, wr.err
+	}
 	if wr.dead || wr.finished {
 		return len(p), nil
 	}
@@ -671,6 +700,9 @@ func (wr *anthropicStreamWriter) Write(p []byte) (int, error) {
 		line := wr.pending[:i]
 		wr.pending = wr.pending[i+1:]
 		wr.processLine(line)
+		if wr.err != nil {
+			return 0, wr.err
+		}
 	}
 	if len(wr.pending) > 1<<20 {
 		wr.pending = nil
@@ -719,13 +751,10 @@ func (wr *anthropicStreamWriter) processLine(line []byte) {
 			msg = "upstream error"
 		}
 		wr.event("error", map[string]any{"error": map[string]any{"type": "api_error", "message": msg}})
-		wr.event("message_stop", map[string]any{})
 		wr.dead, wr.finished = true, true
 		return
 	}
-	if chunk.Usage != nil && chunk.Usage.TotalTokens > 0 {
-		wr.usage = *chunk.Usage
-	}
+	mergeUsage(&wr.usage, chunk.Usage)
 	for _, ch := range chunk.Choices {
 		if len(ch.Delta.Content) > 0 {
 			var cv any
@@ -758,13 +787,14 @@ func (wr *anthropicStreamWriter) stopReason() (string, any) {
 		text := wr.text.String()
 		for _, s := range wr.stopSeqs {
 			if s != "" && strings.HasSuffix(text, s) {
-				seq = s
-				break
+				return "stop_sequence", s
 			}
 		}
 	}
 	return reason, seq
 }
+
+func (wr *anthropicStreamWriter) failed() bool { return wr.dead || wr.err != nil }
 
 func (wr *anthropicStreamWriter) finish() {
 	if wr.finished || wr.dead {
@@ -782,21 +812,5 @@ func (wr *anthropicStreamWriter) finish() {
 }
 
 func (wr *anthropicStreamWriter) Usage() usage {
-	u := wr.usage
-	if u.TotalTokens == 0 {
-		u.PromptTokens = wr.promptEst
-		u.CompletionTokens = (wr.contentLen + 3) / 4
-		u.TotalTokens = u.PromptTokens + u.CompletionTokens
-	} else {
-		if u.PromptTokens == 0 {
-			u.PromptTokens = wr.promptEst
-		}
-		if u.CompletionTokens == 0 {
-			u.CompletionTokens = u.TotalTokens - u.PromptTokens
-			if u.CompletionTokens < 0 {
-				u.CompletionTokens = 0
-			}
-		}
-	}
-	return u
+	return normalizeUsage(wr.usage, wr.promptEst, (wr.contentLen+3)/4)
 }
