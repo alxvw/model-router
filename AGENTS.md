@@ -286,11 +286,21 @@ attribution; both files are embedded and served at `/license` and
   and `/favicon.svg` are GET/HEAD only, `/healthz` returns only `status`, and
   route-level errors use Anthropic/SystemOne shapes on those `/v1` endpoints.
   Login uses a bounded 8 KiB form parser with control-char/UTF-8 rejection;
-  auth throttling uses sliding 5-minute windows with capped 15-minute lockouts
-  and `Retry-After` (fixed bootstrap failure bucket even with legacy
-  any-username bootstrap login), and invalid `/v1` router-key attempts are
-  rate-limited per IP. `reqSem` caps total in-flight requests; write deadlines
-  and upstream stream idle timeouts are bounded.
+  auth throttling uses uniform per-IP/per-username sliding 5-minute windows plus
+  a shared per-IP bootstrap bucket (no account-existence branch), capped
+  15-minute lockouts and `Retry-After`, and invalid `/v1` router-key attempts
+  are checked/recorded atomically after key validation so valid keys still pass
+  from a throttled IP. Legacy unsalted bootstrap session rows are purged on
+  load (new fingerprints carry `hmac:v1:`). `reqSem` caps total in-flight
+  handlers but exempts `/login` and static/health routes; `/login` has a
+  per-IP active-read cap (`maxLoginPerIP`), and write deadlines/upstream stream
+  idle timeouts are bounded. A downstream client disconnect or write timeout is
+  wrapped as `clientStreamError` and not counted as a provider failure;
+  upstream read failures/SSE error events are logged and marked error. Login
+  duplicate `Authorization`/`x-api-key` and other security headers are rejected,
+  `/favicon.ico` is GET/HEAD only, static HEAD responses set `Content-Length`,
+  CSP hashes are deduplicated, COOP/CORP headers are set, and wrong `/v1`
+  methods return 405 in the endpoint's error shape.
 - Upstream SSRF: `validBaseURL` rejects credentials/query/fragment; upstream
   dialer blocks loopback/private/link-local/metadata/CGNAT/benchmarking/
   documentation/broadcast IPs unless `ALLOW_PRIVATE_UPSTREAMS=1`; redirects

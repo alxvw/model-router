@@ -53,11 +53,17 @@ var htmlCSP = buildHTMLCSP(uiHTML, loginHTML)
 
 func buildHTMLCSP(pages ...[]byte) string {
 	var scripts, styles []string
+	seenScripts := map[string]bool{}
+	seenStyles := map[string]bool{}
 	for _, page := range pages {
 		for _, tag := range []string{"script", "style"} {
 			open := []byte("<" + tag + ">")
 			closeTag := []byte("</" + tag + ">")
 			rest := page
+			seen := seenScripts
+			if tag == "style" {
+				seen = seenStyles
+			}
 			for {
 				i := bytes.Index(rest, open)
 				if i < 0 {
@@ -70,10 +76,13 @@ func buildHTMLCSP(pages ...[]byte) string {
 				}
 				sum := sha256.Sum256(rest[:j])
 				h := "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
-				if tag == "script" {
-					scripts = append(scripts, h)
-				} else {
-					styles = append(styles, h)
+				if !seen[h] {
+					seen[h] = true
+					if tag == "script" {
+						scripts = append(scripts, h)
+					} else {
+						styles = append(styles, h)
+					}
 				}
 				rest = rest[j+len(closeTag):]
 			}
@@ -252,6 +261,8 @@ type Server struct {
 	v1Fails   map[string]*authFailure // per-IP invalid /v1 router-key attempts
 	authSem   chan struct{}           // bounds concurrent expensive password checks
 	reqSem    chan struct{}           // bounds total in-flight HTTP handlers
+	loginMu   sync.Mutex
+	loginAct  map[string]int // in-flight /login form reads per remote IP
 }
 
 const (
@@ -262,6 +273,7 @@ const (
 	authV1IPLimit  = 20
 	maxLoginForm   = 8 << 10
 	maxLoginFields = 8
+	maxLoginPerIP  = 8
 )
 
 type authFailure struct {
@@ -363,6 +375,7 @@ func NewServer(cfg Config, store *Store) *Server {
 		v1Fails:   map[string]*authFailure{},
 		authSem:   make(chan struct{}, 4),
 		reqSem:    make(chan struct{}, 256),
+		loginAct:  map[string]int{},
 	}
 }
 
@@ -401,11 +414,13 @@ func verifyDummyPassword(pass string) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(dummyAuthHash)) == 1
 }
 
+const bootstrapHashPrefix = "hmac:v1:"
+
 func (s *Server) bootstrapFingerprint(password string) string {
 	mac := hmac.New(sha256.New, s.store.masterKey)
 	_, _ = mac.Write([]byte("bootstrap-password:"))
 	_, _ = mac.Write([]byte(password))
-	return hex.EncodeToString(mac.Sum(nil))
+	return bootstrapHashPrefix + hex.EncodeToString(mac.Sum(nil))
 }
 
 // checkCredentials validates a username/password pair and returns the
@@ -498,25 +513,63 @@ func closeAfterResponse(w http.ResponseWriter) {
 	w.Header().Set("Connection", "close")
 }
 
-// authUserKey maps bootstrap attempts without a stored account to one fixed
-// bucket so rotating arbitrary usernames cannot bypass per-user throttling.
-func (s *Server) authUserKey(user string) string {
-	u := strings.ToLower(strings.TrimSpace(user))
-	if s.cfg.AdminPassword != "" {
-		if acct, found := s.store.AccountByUsername(u); !found || !acct.Enabled {
-			return "admin"
-		}
+func (s *Server) enterLogin(r *http.Request) bool {
+	ip := s.authRemoteIP(r)
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	if s.loginAct[ip] >= maxLoginPerIP {
+		return false
 	}
-	return u
+	if s.loginAct == nil {
+		s.loginAct = map[string]int{}
+	}
+	s.loginAct[ip]++
+	return true
+}
+
+func (s *Server) leaveLogin(r *http.Request) {
+	ip := s.authRemoteIP(r)
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	if n := s.loginAct[ip]; n <= 1 {
+		delete(s.loginAct, ip)
+	} else {
+		s.loginAct[ip] = n - 1
+	}
+}
+
+// authKeys returns the sliding-window buckets used for an auth failure:
+// per-IP, per-submitted-username (uniform regardless of whether the account
+// exists), and one shared bootstrap bucket per IP so rotating usernames cannot
+// bypass per-user throttling.
+func (s *Server) authKeys(r *http.Request, user string) []struct {
+	key   string
+	limit int
+} {
+	ip := s.authRemoteIP(r)
+	keys := []struct {
+		key   string
+		limit int
+	}{{ip, authIPLimit}}
+	if user != "" {
+		u := strings.ToLower(strings.TrimSpace(user))
+		keys = append(keys, struct {
+			key   string
+			limit int
+		}{ip + "|" + u, authUserLimit})
+	}
+	if s.cfg.AdminPassword != "" {
+		keys = append(keys, struct {
+			key   string
+			limit int
+		}{ip + "|!bootstrap", authUserLimit})
+	}
+	return keys
 }
 
 func (s *Server) authAllowed(r *http.Request, user string) (bool, time.Duration) {
 	now := time.Now()
-	ip := s.authRemoteIP(r)
-	keys := []string{ip}
-	if user != "" {
-		keys = append(keys, ip+"|"+s.authUserKey(user))
-	}
+	keys := s.authKeys(r, user)
 	s.authMu.Lock()
 	defer s.authMu.Unlock()
 	if len(s.authFails) > 2048 {
@@ -528,8 +581,8 @@ func (s *Server) authAllowed(r *http.Request, user string) (bool, time.Duration)
 		}
 	}
 	var wait time.Duration
-	for _, key := range keys {
-		if f := s.authFails[key]; f != nil {
+	for _, item := range keys {
+		if f := s.authFails[item.key]; f != nil {
 			if blocked, d := f.blocked(now); blocked && d > wait {
 				wait = d
 			}
@@ -543,11 +596,7 @@ func (s *Server) authAllowed(r *http.Request, user string) (bool, time.Duration)
 
 func (s *Server) noteAuthFailure(r *http.Request, user string) {
 	now := time.Now()
-	ip := s.authRemoteIP(r)
-	keys := []struct {
-		key   string
-		limit int
-	}{{ip, authIPLimit}, {ip + "|" + s.authUserKey(user), authUserLimit}}
+	keys := s.authKeys(r, user)
 	s.authMu.Lock()
 	defer s.authMu.Unlock()
 	for _, item := range keys {
@@ -561,10 +610,10 @@ func (s *Server) noteAuthFailure(r *http.Request, user string) {
 }
 
 func (s *Server) clearAuthFailures(r *http.Request, user string) {
-	ip := s.authRemoteIP(r)
 	s.authMu.Lock()
-	delete(s.authFails, ip)
-	delete(s.authFails, ip+"|"+s.authUserKey(user))
+	for _, item := range s.authKeys(r, user) {
+		delete(s.authFails, item.key)
+	}
 	s.authMu.Unlock()
 }
 
@@ -583,43 +632,31 @@ func (s *Server) authSlot(ctx context.Context) bool {
 
 func (s *Server) releaseAuthSlot() { <-s.authSem }
 
-func (s *Server) v1AuthAllowed(r *http.Request) (bool, time.Duration) {
+func (s *Server) noteV1InvalidAttempt(r *http.Request) (bool, time.Duration) {
 	now := time.Now()
 	ip := s.authRemoteIP(r)
 	s.authMu.Lock()
 	defer s.authMu.Unlock()
 	f := s.v1Fails[ip]
-	if f == nil {
-		return true, 0
+	if f != nil {
+		if blocked, wait := f.blocked(now); blocked {
+			return true, wait
+		}
 	}
-	if blocked, wait := f.blocked(now); blocked {
-		return false, wait
-	}
-	if f.failures == 0 && f.blockedUntil.IsZero() {
-		delete(s.v1Fails, ip)
-	}
-	return true, 0
-}
-
-func (s *Server) noteV1AuthFailure(r *http.Request) {
-	now := time.Now()
-	ip := s.authRemoteIP(r)
-	s.authMu.Lock()
-	defer s.authMu.Unlock()
 	if len(s.v1Fails) > 2048 {
-		for k, f := range s.v1Fails {
-			blocked, _ := f.blocked(now)
-			if !blocked && f.failures == 0 {
+		for k, b := range s.v1Fails {
+			blocked, _ := b.blocked(now)
+			if !blocked && b.failures == 0 {
 				delete(s.v1Fails, k)
 			}
 		}
 	}
-	f := s.v1Fails[ip]
 	if f == nil {
 		f = &authFailure{}
 		s.v1Fails[ip] = f
 	}
 	f.record(now, authV1IPLimit)
+	return false, 0
 }
 
 func (s *Server) clearV1AuthFailures(r *http.Request) {
@@ -914,15 +951,16 @@ func (s *Server) authenticateFmt(w http.ResponseWriter, r *http.Request, f errFo
 		writeFmtErr(w, f, 401, "missing API key: create a router key in the web UI and send Authorization: Bearer <key> (or x-api-key)", "invalid_api_key")
 		return nil, false
 	}
-	if allowed, wait := s.v1AuthAllowed(r); !allowed {
-		setRetryAfter(w, wait)
-		writeFmtErr(w, f, 429, "too many invalid API key attempts", "rate_limit_exceeded")
-		return nil, false
-	}
 	rk, msg := s.store.ReserveRouter(hashKey(tok), time.Now().Unix())
 	if rk == nil {
 		if msg == "invalid API key" {
-			s.noteV1AuthFailure(r)
+			if blocked, wait := s.noteV1InvalidAttempt(r); blocked {
+				setRetryAfter(w, wait)
+				writeFmtErr(w, f, 429, "too many invalid API key attempts", "rate_limit_exceeded")
+				return nil, false
+			}
+			writeFmtErr(w, f, 401, msg, "invalid_api_key")
+			return nil, false
 		}
 		switch msg {
 		case "router key disabled":
@@ -2537,6 +2575,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			writeHTML(w, 429, renderLoginPage("Too many failed attempts. Try again later.", ""))
 			return
 		}
+		if !s.enterLogin(r) {
+			setRetryAfter(w, time.Second)
+			closeAfterResponse(w)
+			writeHTML(w, 429, renderLoginPage("Too many concurrent login attempts. Try again shortly.", ""))
+			return
+		}
+		defer s.leaveLogin(r)
 		rc := http.NewResponseController(w)
 		_ = rc.SetReadDeadline(time.Now().Add(5 * time.Second))
 		body, err := readBody(r, maxLoginForm)
@@ -2749,20 +2794,28 @@ func (s *Server) hostAllowed(r *http.Request) bool {
 func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	fmtErr := errorFormatForRequest(r)
-	select {
-	case s.reqSem <- struct{}{}:
-		defer func() { <-s.reqSem }()
-	default:
-		setRetryAfter(w, time.Second)
-		writeFmtErr(w, fmtErr, 503, "server busy; try again", "overloaded")
-		return
+	// Login has its own bounded body, read deadline, and per-IP concurrency
+	// limiter; health/static endpoints must stay available even under load.
+	exemptSem := path == "/login" || path == "/healthz" || path == "/favicon.svg" ||
+		path == "/favicon.ico" || path == "/license" || path == "/third-party-notices"
+	if !exemptSem {
+		select {
+		case s.reqSem <- struct{}{}:
+			defer func() { <-s.reqSem }()
+		default:
+			setRetryAfter(w, time.Second)
+			writeFmtErr(w, fmtErr, 503, "server busy; try again", "overloaded")
+			return
+		}
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 	if r.TLS != nil {
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 	}
-	for _, name := range []string{"Origin", "Sec-Fetch-Site", "Content-Type", "Authorization"} {
+	for _, name := range []string{"Origin", "Sec-Fetch-Site", "Content-Type", "Authorization", "X-Api-Key"} {
 		if len(r.Header.Values(name)) > 1 {
 			writeFmtErr(w, fmtErr, 400, "duplicate "+name+" header", "invalid_request")
 			return
@@ -2800,11 +2853,17 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/svg+xml")
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'")
+		w.Header().Set("Content-Length", strconv.Itoa(len(faviconSVG)))
 		w.WriteHeader(200)
 		if r.Method == http.MethodGet {
 			_, _ = w.Write(faviconSVG)
 		}
 	case path == "/favicon.ico":
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		http.Redirect(w, r, "/favicon.svg", http.StatusMovedPermanently)
 	case (path == "/license" || path == "/third-party-notices") && (r.Method == http.MethodGet || r.Method == http.MethodHead):
 		body := licenseFile
@@ -2813,7 +2872,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Cache-Control", "public, max-age=3600")
-		// Expose as a static header, allowing HEAD to end after the shared route path.
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 		w.WriteHeader(200)
 		if r.Method == http.MethodGet {
 			_, _ = w.Write(body)
@@ -3097,7 +3156,25 @@ func (s *Server) handleV1(w http.ResponseWriter, r *http.Request) {
 		s.embeddingsAPI(w, r, rk)
 		return
 	}
-	writeErr(w, 404, "not found: "+path, "not_found")
+	fmtErr := errorFormatForRequest(r)
+	if allow, known := v1AllowedMethods(path); known {
+		w.Header().Set("Allow", strings.Join(allow, ", "))
+		writeFmtErr(w, fmtErr, http.StatusMethodNotAllowed, "method not allowed", "method_not_allowed")
+		return
+	}
+	writeFmtErr(w, fmtErr, 404, "not found: "+path, "not_found")
+}
+
+func v1AllowedMethods(path string) ([]string, bool) {
+	switch {
+	case path == "/v1/models" || strings.HasPrefix(path, "/v1/models/"):
+		return []string{"GET"}, true
+	case path == "/v1/chat/completions" || path == "/v1/completions" || path == "/v1/messages" ||
+		path == "/v1/messages/count_tokens" || path == "/v1/systemone" ||
+		path == "/v1/responses" || path == "/v1/embeddings":
+		return []string{"POST"}, true
+	}
+	return nil, false
 }
 
 func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
@@ -3892,6 +3969,12 @@ type streamSink interface {
 type streamWriterFactory func(w http.ResponseWriter, fl http.Flusher, att Attempt, promptEst int64) streamSink
 
 // streamCapture forwards SSE to the client while harvesting usage/content size.
+// clientStreamError marks a failed write to the downstream client (or its write
+// deadline); it must not be counted as a provider failure.
+type clientStreamError struct{ err error }
+
+func (e *clientStreamError) Error() string { return e.err.Error() }
+
 type streamCapture struct {
 	w          http.ResponseWriter
 	flusher    http.Flusher
@@ -3909,6 +3992,9 @@ func newStreamCapture(w http.ResponseWriter, fl http.Flusher, promptEst int64) *
 func (c *streamCapture) Write(p []byte) (int, error) {
 	setResponseWriteDeadline(c.w, responseWriteTimeout)
 	n, err := c.w.Write(p)
+	if err != nil {
+		err = &clientStreamError{err: err}
+	}
 	if c.flusher != nil {
 		c.flusher.Flush()
 	}
@@ -4040,10 +4126,16 @@ func (s *Server) tryStream(w http.ResponseWriter, r *http.Request, a *Attempt, s
 	idleBody := newIdleReadCloser(resp.Body, s.cfg.UpstreamTimeout)
 	defer idleBody.Close()
 	if _, copyErr := io.CopyBuffer(sink, idleBody, make([]byte, 8192)); copyErr != nil {
-		return true, sink.Usage(), "error", 0, "stream interrupted: " + truncate(redactSecrets(copyErr.Error(), a.Snap.Secret), 160), 200, false
+		if _, clientGone := copyErr.(*clientStreamError); clientGone || r.Context().Err() != nil || errors.Is(copyErr, context.Canceled) {
+			return true, sink.Usage(), "", 0, "", 200, true
+		}
+		safeErr := redactSecrets(copyErr.Error(), a.Snap.Secret)
+		log.Printf("upstream stream read failed (%s/%s): %s", a.Snap.Provider, a.RawModel, truncate(safeErr, 160))
+		return true, sink.Usage(), "error", 0, "stream interrupted: " + truncate(safeErr, 160), 200, false
 	}
 	sink.finish()
 	if sink.failed() {
+		log.Printf("upstream stream error event (%s/%s)", a.Snap.Provider, a.RawModel)
 		return true, sink.Usage(), "error", 0, "upstream stream error", 200, false
 	}
 	s.store.RecordModelCheck(a.Snap.ID, a.RawModel, "ok", "")

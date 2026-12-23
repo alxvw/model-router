@@ -1619,6 +1619,10 @@ func LoadStore(path string, masterKey []byte) (*Store, error) {
 			s.dirty = true
 			continue
 		}
+		if sess.Bootstrap && !strings.HasPrefix(sess.BootstrapHash, bootstrapHashPrefix) {
+			s.dirty = true // purge pre-upgrade unsalted bootstrap-session fingerprints
+			continue
+		}
 		if sess.ExpiresAt > now && (sess.Bootstrap || sess.Role == "admin" || sess.Role == "operator") {
 			if sess.Role != "admin" && sess.Role != "operator" {
 				sess.Role = "operator"

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -6172,7 +6173,7 @@ func TestLegacyAccountRehashedOnLogin(t *testing.T) {
 }
 
 func TestRouteErrorShapesAndStaticMethods(t *testing.T) {
-	_, _, ts := setup(t)
+	srv, store, ts := setup(t)
 	code, _, body := doReq(t, http.MethodPost, ts.URL+"/v1/messages", `{}`, map[string]string{"Content-Type": "text/plain"}, "", "")
 	if code != 415 || !strings.Contains(body, `"type":"error"`) || !strings.Contains(body, `"type":"invalid_request_error"`) {
 		t.Fatalf("anthropic route error = %d %q", code, body)
@@ -6181,8 +6182,15 @@ func TestRouteErrorShapesAndStaticMethods(t *testing.T) {
 	if code != 415 || !strings.Contains(body, `"code":415`) {
 		t.Fatalf("systemone route error = %d %q", code, body)
 	}
+	code, _, body = doReq(t, http.MethodGet, ts.URL+"/v1/messages", "", map[string]string{"anthropic-version": "2023-06-01"}, "", "")
+	if code != 405 || !strings.Contains(body, `"type":"error"`) {
+		t.Fatalf("anthropic wrong-method = %d %q", code, body)
+	}
 	if code, _, _ := doReq(t, http.MethodPost, ts.URL+"/favicon.svg", "", nil, "", ""); code != 405 {
 		t.Fatalf("POST favicon = %d, want 405", code)
+	}
+	if code, _, _ := doReq(t, http.MethodPost, ts.URL+"/favicon.ico", "", nil, "", ""); code != 405 {
+		t.Fatalf("POST favicon.ico = %d, want 405", code)
 	}
 	if code, _, _ := doReq(t, http.MethodPost, ts.URL+"/healthz", "", nil, "", ""); code != 405 {
 		t.Fatalf("POST healthz = %d, want 405", code)
@@ -6195,4 +6203,110 @@ func TestRouteErrorShapesAndStaticMethods(t *testing.T) {
 	if err != nil || respLogout.StatusCode != 303 {
 		t.Fatalf("anonymous logout = %v, %v", respLogout, err)
 	}
+	code, hdr, _ := doReq(t, http.MethodHead, ts.URL+"/license", "", nil, "", "")
+	if code != 200 || hdr.Get("Content-Length") == "" {
+		t.Fatalf("HEAD /license = %d Content-Length=%q", code, hdr.Get("Content-Length"))
+	}
+	// Exempt endpoints stay available even when the global handler semaphore is full.
+	for i := 0; i < cap(srv.reqSem); i++ {
+		srv.reqSem <- struct{}{}
+	}
+	code, _, _ = doReq(t, http.MethodGet, ts.URL+"/healthz", "", nil, "", "")
+	if code != 200 {
+		t.Fatalf("healthz with full reqSem = %d", code)
+	}
+	code, _, _ = doReq(t, http.MethodGet, ts.URL+"/api/me", "", nil, "admin", "pw")
+	if code != 503 {
+		t.Fatalf("api with full reqSem = %d, want 503", code)
+	}
+	for i := 0; i < cap(srv.reqSem); i++ {
+		<-srv.reqSem
+	}
+	// Duplicate x-api-key headers are rejected like Authorization.
+	dupKey, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/models", nil)
+	dupKey.Header.Add("x-api-key", "one")
+	dupKey.Header.Add("x-api-key", "two")
+	respDup, err := http.DefaultClient.Do(dupKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respDup.Body.Close()
+	if respDup.StatusCode != 400 {
+		t.Fatalf("duplicate x-api-key = %d, want 400", respDup.StatusCode)
+	}
+
+	// A per-IP invalid-key block must not reject a valid key from the same IP.
+	store2, _, _ := tempStore(t)
+	srv2 := NewServer(Config{Host: "127.0.0.1", Port: "8471", AdminPassword: "pw-v1", ProbeTimeout: time.Second, UpstreamTimeout: time.Second}, store2)
+	_, validKey, err := store2.AddRouter("rt", 0, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts2 := httptest.NewServer(http.HandlerFunc(srv2.route))
+	defer ts2.Close()
+	for i := 0; i < authV1IPLimit+1; i++ {
+		doReq(t, http.MethodGet, ts2.URL+"/v1/models", "", map[string]string{"Authorization": "Bearer invalid"}, "", "")
+	}
+	if code, hdr, _ := doReq(t, http.MethodGet, ts2.URL+"/v1/models", "", map[string]string{"Authorization": "Bearer invalid"}, "", ""); code != 429 || hdr.Get("Retry-After") == "" {
+		t.Fatalf("invalid key not throttled = %d Retry-After=%q", code, hdr.Get("Retry-After"))
+	}
+	if code, _, body := doReq(t, http.MethodGet, ts2.URL+"/v1/models", "", map[string]string{"Authorization": "Bearer " + validKey}, "", ""); code != 200 {
+		t.Fatalf("valid key blocked by invalid-key throttle = %d %q", code, body)
+	}
+
+	// Existing and unknown usernames behave identically after failures (no oracle).
+	store3, _, _ := tempStore(t)
+	if _, err := store3.AddAccount("realuser", "real-pass-1", "operator"); err != nil {
+		t.Fatal(err)
+	}
+	srv3 := NewServer(Config{Host: "127.0.0.1", Port: "8471", AdminPassword: "pw-admin", ProbeTimeout: time.Second, UpstreamTimeout: time.Second}, store3)
+	ts3 := httptest.NewServer(http.HandlerFunc(srv3.route))
+	defer ts3.Close()
+	for i := 0; i < authUserLimit; i++ {
+		doReq(t, http.MethodGet, ts3.URL+"/api/me", "", nil, "realuser", "wrong")
+	}
+	codeKnown, _, _ := doReq(t, http.MethodGet, ts3.URL+"/api/me", "", nil, "realuser", "real-pass-1")
+	codeUnknown, _, _ := doReq(t, http.MethodGet, ts3.URL+"/api/me", "", nil, "unknown-user", "pw-admin")
+	if codeKnown != 429 || codeUnknown != 429 {
+		t.Fatalf("account oracle: known=%d unknown=%d", codeKnown, codeUnknown)
+	}
+	if store == nil {
+		t.Fatal("store unused")
+	}
 }
+
+func TestClientStreamErrorAndLegacyBootstrapPurge(t *testing.T) {
+	c := newStreamCapture(&failingResponseWriter{}, nil, 1)
+	if _, err := c.Write([]byte("data: hello\n\n")); err == nil {
+		t.Fatal("failing client write returned nil")
+	} else if _, ok := err.(*clientStreamError); !ok {
+		t.Fatalf("stream error type = %T", err)
+	}
+
+	store, _, master := tempStore(t)
+	store.AddSession("old-token", &principal{Username: "admin", Role: "admin", Bootstrap: true}, time.Now().Add(time.Hour).Unix())
+	store.mu.Lock()
+	store.data.Sessions[0].BootstrapHash = hashKey("bootstrap-password:old")
+	store.mu.Unlock()
+	if err := store.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := LoadStore(store.path, master)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.data.Sessions) != 0 {
+		t.Fatalf("legacy bootstrap session not purged: %+v", reloaded.data.Sessions)
+	}
+}
+
+type failingResponseWriter struct{ h http.Header }
+
+func (f *failingResponseWriter) Header() http.Header {
+	if f.h == nil {
+		f.h = http.Header{}
+	}
+	return f.h
+}
+func (f *failingResponseWriter) WriteHeader(int)           {}
+func (f *failingResponseWriter) Write([]byte) (int, error) { return 0, errors.New("client gone") }

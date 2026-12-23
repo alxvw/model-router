@@ -273,14 +273,19 @@ Everything is embedded in the binary — `ui.html`, `login.html`, `favicon.svg`,
   a valid full same-origin `Origin`/`Sec-Fetch-Site`/`Referer` signal (cookie
   authenticated browser writes must provide one), no duplicate security
   headers, and JSON `Content-Type` for API/MCP/v1; Host must match
-  `ALLOWED_HOSTS`/bind address. Login/Basic checks use sliding failure windows,
-  bounded login forms, capped lockouts with `Retry-After`, and dummy PBKDF2
-  hashes for unknown users; invalid `/v1` router keys are rate-limited per IP.
+  `ALLOWED_HOSTS`/bind address. Login/Basic checks use uniform sliding failure
+  windows, bounded login forms, capped lockouts with `Retry-After`, and dummy
+  PBKDF2 hashes for unknown users. Invalid `/v1` router keys are rate-limited
+  per IP only after validation fails, so valid keys from the same IP still work.
+  `/login` and static/health routes bypass the global handler semaphore, and
+  `/login` has a per-IP concurrent-read cap.
 - Security headers: hash-based CSP for inline scripts/styles (no
-  `script-src`/`style-src` `'unsafe-inline'`), `frame-ancestors 'none'`, `X-Frame-Options: DENY`,
+  `script-src`/`style-src` `'unsafe-inline'`), COOP/CORP same-origin,
+  `frame-ancestors 'none'`, `X-Frame-Options: DENY`,
   `nosniff`, `Referrer-Policy`, `Permissions-Policy`, `Cache-Control: no-store`
   on JSON, plus HSTS when built-in HTTPS is active. Streaming responses use
-  bounded upstream idle timeouts and per-write response deadlines.
+  bounded upstream idle timeouts and per-write response deadlines; downstream
+  client disconnects/write timeouts are not counted as provider failures.
 - `/v1` fails closed while no router keys exist; `ALLOW_OPEN_V1=1` is an
   explicit local-only opt-in. Request limits are reserved at auth time.
 - Upstream requests reject credentials/query/fragment in base URLs, block
