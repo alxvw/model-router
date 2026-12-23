@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"compress/gzip"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -783,6 +784,653 @@ func newID() string {
 	return hex.EncodeToString(b)
 }
 
+const storeFormatV2 = 2
+
+// storeFileV2 is the compact, gzip-compressed on-disk format. It uses a
+// shared string dictionary and positional row arrays so repeated field names
+// and model/provider strings are stored once. The logical storeFile schema
+// (and all API/backup JSON) is unchanged; legacy plain JSON is still readable.
+type storeFileV2 struct {
+	V  int      `json:"v"`
+	S  []string `json:"s,omitempty"`
+	U  [][]any  `json:"u,omitempty"`
+	R  [][]any  `json:"r,omitempty"`
+	E  [][]any  `json:"e,omitempty"`
+	C  [][]any  `json:"c,omitempty"`
+	A  [][]any  `json:"a,omitempty"`
+	SS [][]any  `json:"ss,omitempty"`
+	H  []uint32 `json:"h,omitempty"`
+}
+
+type storeV2Encoder struct {
+	strs []string
+	idx  map[string]uint32
+}
+
+func newStoreV2Encoder() *storeV2Encoder {
+	return &storeV2Encoder{strs: []string{""}, idx: map[string]uint32{"": 0}}
+}
+
+func (e *storeV2Encoder) ref(s string) uint32 {
+	if id, ok := e.idx[s]; ok {
+		return id
+	}
+	id := uint32(len(e.strs))
+	e.strs = append(e.strs, s)
+	e.idx[s] = id
+	return id
+}
+
+func encodeStoreV2(snap *storeFile) storeFileV2 {
+	enc := newStoreV2Encoder()
+	out := storeFileV2{V: storeFormatV2}
+	for _, k := range snap.Upstream {
+		if k == nil {
+			continue
+		}
+		order := make([]string, 0, len(k.Models)+len(k.ModelChecks))
+		seen := make(map[string]bool, len(k.Models)+len(k.ModelChecks))
+		for _, raw := range k.Models {
+			if !seen[raw] {
+				seen[raw] = true
+				order = append(order, raw)
+			}
+		}
+		var extras []string
+		for raw := range k.ModelChecks {
+			if !seen[raw] {
+				extras = append(extras, raw)
+			}
+		}
+		for raw := range k.ModelTPS {
+			if !seen[raw] {
+				extras = append(extras, raw)
+			}
+		}
+		for raw := range k.ModelBench {
+			if !seen[raw] {
+				extras = append(extras, raw)
+			}
+		}
+		sort.Strings(extras)
+		for _, raw := range extras {
+			if !seen[raw] {
+				seen[raw] = true
+				order = append(order, raw)
+			}
+		}
+		modelRows := make([]any, 0, len(order))
+		inModels := make(map[string]bool, len(k.Models))
+		for _, raw := range k.Models {
+			inModels[raw] = true
+		}
+		for _, raw := range order {
+			mask := 0
+			if inModels[raw] {
+				mask |= 1
+			}
+			var status, errMsg any
+			var checkedAt int64
+			if mc, ok := k.ModelChecks[raw]; ok {
+				mask |= 2
+				status = enc.ref(mc.Status)
+				errMsg = enc.ref(mc.Error)
+				checkedAt = mc.CheckedAt
+			} else {
+				status = uint32(0)
+				errMsg = uint32(0)
+			}
+			var tps any = 0.0
+			if v, ok := k.ModelTPS[raw]; ok {
+				mask |= 4
+				tps = v
+			}
+			var ttft int64
+			var benchTPS, benchAt any = 0.0, int64(0)
+			if br, ok := k.ModelBench[raw]; ok {
+				mask |= 8
+				ttft = br.TTFTMS
+				benchTPS = br.TPS
+				benchAt = br.At
+			}
+			modelRows = append(modelRows, []any{
+				enc.ref(raw), mask, status, errMsg, checkedAt, tps, ttft, benchTPS, benchAt,
+			})
+		}
+		b2i := func(b bool) int {
+			if b {
+				return 1
+			}
+			return 0
+		}
+		out.U = append(out.U, []any{
+			enc.ref(k.ID), enc.ref(k.Label), enc.ref(k.Provider), enc.ref(k.SecretEnc),
+			enc.ref(k.SecretLegacy), enc.ref(k.Last4), enc.ref(k.BaseURL), b2i(k.Enabled),
+			k.TokenLimit, k.RequestLimit, k.TokensUsed, k.RequestsUsed,
+			enc.ref(k.Status), enc.ref(k.LastError), k.LatencyMS, k.LastChecked,
+			k.CooldownUntil, k.DownSince, k.NextProbe, k.SkipVerifyUntil,
+			k.Failures, k.Successes, k.CreatedAt, modelRows,
+		})
+	}
+	for _, rk := range snap.Routers {
+		if rk == nil {
+			continue
+		}
+		b2i := 0
+		if rk.Enabled {
+			b2i = 1
+		}
+		out.R = append(out.R, []any{
+			enc.ref(rk.ID), enc.ref(rk.Label), enc.ref(rk.KeyHash), enc.ref(rk.KeyPrefix),
+			b2i, rk.TokenLimit, rk.RequestLimit, rk.ExpiresAt,
+			rk.TokensUsed, rk.RequestsUsed, rk.CreatedAt,
+		})
+	}
+	for _, ev := range snap.Events {
+		if ev == nil {
+			continue
+		}
+		out.E = append(out.E, []any{
+			ev.TS, enc.ref(ev.Model), enc.ref(ev.ActualModel), enc.ref(ev.Provider),
+			enc.ref(ev.UpstreamID), enc.ref(ev.RouterID), ev.PromptTokens, ev.CompTokens,
+			ev.TotalTokens, enc.ref(ev.Status), ev.LatencyMS,
+		})
+	}
+	for _, cp := range snap.CustomProviders {
+		if cp == nil {
+			continue
+		}
+		so := 0
+		if cp.SystemOne {
+			so = 1
+		}
+		out.C = append(out.C, []any{
+			enc.ref(cp.ID), enc.ref(cp.Label), enc.ref(cp.BaseURL), so,
+		})
+	}
+	for _, a := range snap.Accounts {
+		if a == nil {
+			continue
+		}
+		en := 0
+		if a.Enabled {
+			en = 1
+		}
+		out.A = append(out.A, []any{
+			enc.ref(a.ID), enc.ref(a.Username), enc.ref(a.Role), enc.ref(a.Salt),
+			enc.ref(a.PassHash), a.Iterations, enc.ref(a.KDF), en, a.CreatedAt,
+		})
+	}
+	for _, sr := range snap.Sessions {
+		if sr == nil {
+			continue
+		}
+		bs := 0
+		if sr.Bootstrap {
+			bs = 1
+		}
+		out.SS = append(out.SS, []any{
+			enc.ref(sr.TokenHash), enc.ref(sr.ID), enc.ref(sr.Username), enc.ref(sr.Role),
+			bs, enc.ref(sr.BootstrapHash), sr.CreatedAt, sr.ExpiresAt,
+		})
+	}
+	if len(snap.HiddenModels) > 0 {
+		keys := make([]string, 0, len(snap.HiddenModels))
+		for k, v := range snap.HiddenModels {
+			if v {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			out.H = append(out.H, enc.ref(k))
+		}
+	}
+	out.S = enc.strs
+	return out
+}
+
+type storeV2Decoder struct {
+	strs []string
+}
+
+func (d *storeV2Decoder) str(v any) (string, error) {
+	if v == nil {
+		return "", nil
+	}
+	n, ok := v.(json.Number)
+	if !ok {
+		return "", errors.New("invalid string reference")
+	}
+	i, err := n.Int64()
+	if err != nil || i < 0 || int(i) >= len(d.strs) {
+		return "", errors.New("string reference out of range")
+	}
+	return d.strs[i], nil
+}
+
+func v2Int(v any) (int64, error) {
+	if v == nil {
+		return 0, nil
+	}
+	n, ok := v.(json.Number)
+	if !ok {
+		return 0, errors.New("invalid integer")
+	}
+	return n.Int64()
+}
+
+func v2Float(v any) (float64, error) {
+	if v == nil {
+		return 0, nil
+	}
+	n, ok := v.(json.Number)
+	if !ok {
+		return 0, errors.New("invalid number")
+	}
+	return n.Float64()
+}
+
+func v2Bool(v any) (bool, error) {
+	if v == nil {
+		return false, nil
+	}
+	b, ok := v.(bool)
+	if !ok {
+		n, err := v2Int(v)
+		if err != nil {
+			return false, errors.New("invalid bool")
+		}
+		return n != 0, nil
+	}
+	return b, nil
+}
+
+func rowCell(row []any, i int) any {
+	if i < 0 || i >= len(row) {
+		return nil
+	}
+	return row[i]
+}
+
+func decodeStoreV2(v2 *storeFileV2) (storeFile, error) {
+	if v2.V != storeFormatV2 {
+		return storeFile{}, errors.New("unsupported store format version")
+	}
+	d := &storeV2Decoder{strs: v2.S}
+	if len(v2.S) == 0 {
+		v2.S = []string{""}
+		d.strs = v2.S
+	}
+	sf := storeFile{Version: 1}
+	rowErr := func(what string, err error) (storeFile, error) {
+		return storeFile{}, fmt.Errorf("%s: %w", what, err)
+	}
+	for _, row := range v2.U {
+		id, err := d.str(rowCell(row, 0))
+		if err != nil {
+			return rowErr("upstream id", err)
+		}
+		label, err := d.str(rowCell(row, 1))
+		if err != nil {
+			return rowErr("upstream label", err)
+		}
+		provider, err := d.str(rowCell(row, 2))
+		if err != nil {
+			return rowErr("upstream provider", err)
+		}
+		secretEnc, err := d.str(rowCell(row, 3))
+		if err != nil {
+			return rowErr("upstream secret", err)
+		}
+		secretLegacy, err := d.str(rowCell(row, 4))
+		if err != nil {
+			return rowErr("upstream legacy secret", err)
+		}
+		last4, err := d.str(rowCell(row, 5))
+		if err != nil {
+			return rowErr("upstream last4", err)
+		}
+		baseURL, err := d.str(rowCell(row, 6))
+		if err != nil {
+			return rowErr("upstream base_url", err)
+		}
+		enabled, err := v2Bool(rowCell(row, 7))
+		if err != nil {
+			return rowErr("upstream enabled", err)
+		}
+		vals := make([]int64, 4)
+		for i := range vals {
+			vals[i], err = v2Int(rowCell(row, 8+i))
+			if err != nil {
+				return rowErr("upstream integer", err)
+			}
+		}
+		status, err := d.str(rowCell(row, 12))
+		if err != nil {
+			return rowErr("upstream status", err)
+		}
+		lastErr, err := d.str(rowCell(row, 13))
+		if err != nil {
+			return rowErr("upstream error", err)
+		}
+		nums := make([]int64, 9)
+		for i := range nums {
+			nums[i], err = v2Int(rowCell(row, 14+i))
+			if err != nil {
+				return rowErr("upstream integer", err)
+			}
+		}
+		u := &UpstreamKey{
+			ID: id, Label: label, Provider: provider, SecretEnc: secretEnc,
+			SecretLegacy: secretLegacy, Last4: last4, BaseURL: baseURL, Enabled: enabled,
+			TokenLimit: vals[0], RequestLimit: vals[1], TokensUsed: vals[2], RequestsUsed: vals[3],
+			Status: status, LastError: lastErr, LatencyMS: nums[0], LastChecked: nums[1],
+			CooldownUntil: nums[2], DownSince: nums[3], NextProbe: nums[4], SkipVerifyUntil: nums[5],
+			Failures: int(nums[6]), Successes: int(nums[7]), CreatedAt: nums[8],
+		}
+		if mr, ok := rowCell(row, 23).([]any); ok {
+			for _, rv := range mr {
+				mrow, ok := rv.([]any)
+				if !ok {
+					return rowErr("model row", errors.New("invalid model row"))
+				}
+				raw, err := d.str(rowCell(mrow, 0))
+				if err != nil {
+					return rowErr("model id", err)
+				}
+				mask, err := v2Int(rowCell(mrow, 1))
+				if err != nil {
+					return rowErr("model mask", err)
+				}
+				status, err := d.str(rowCell(mrow, 2))
+				if err != nil {
+					return rowErr("check status", err)
+				}
+				chkErr, err := d.str(rowCell(mrow, 3))
+				if err != nil {
+					return rowErr("check error", err)
+				}
+				checkedAt, err := v2Int(rowCell(mrow, 4))
+				if err != nil {
+					return rowErr("check timestamp", err)
+				}
+				tps, err := v2Float(rowCell(mrow, 5))
+				if err != nil {
+					return rowErr("model tps", err)
+				}
+				ttft, err := v2Int(rowCell(mrow, 6))
+				if err != nil {
+					return rowErr("bench ttft", err)
+				}
+				benchTPS, err := v2Float(rowCell(mrow, 7))
+				if err != nil {
+					return rowErr("bench tps", err)
+				}
+				benchAt, err := v2Int(rowCell(mrow, 8))
+				if err != nil {
+					return rowErr("bench at", err)
+				}
+				if mask&1 != 0 {
+					u.Models = append(u.Models, raw)
+				}
+				if mask&2 != 0 {
+					if u.ModelChecks == nil {
+						u.ModelChecks = map[string]ModelCheck{}
+					}
+					u.ModelChecks[raw] = ModelCheck{Status: status, Error: chkErr, CheckedAt: checkedAt}
+				}
+				if mask&4 != 0 {
+					if u.ModelTPS == nil {
+						u.ModelTPS = map[string]float64{}
+					}
+					u.ModelTPS[raw] = tps
+				}
+				if mask&8 != 0 {
+					if u.ModelBench == nil {
+						u.ModelBench = map[string]BenchResult{}
+					}
+					u.ModelBench[raw] = BenchResult{TTFTMS: ttft, TPS: benchTPS, At: benchAt}
+				}
+			}
+		}
+		sf.Upstream = append(sf.Upstream, u)
+	}
+	for _, row := range v2.R {
+		id, err := d.str(rowCell(row, 0))
+		if err != nil {
+			return rowErr("router id", err)
+		}
+		label, err := d.str(rowCell(row, 1))
+		if err != nil {
+			return rowErr("router label", err)
+		}
+		keyHash, err := d.str(rowCell(row, 2))
+		if err != nil {
+			return rowErr("router hash", err)
+		}
+		keyPrefix, err := d.str(rowCell(row, 3))
+		if err != nil {
+			return rowErr("router prefix", err)
+		}
+		enabled, err := v2Bool(rowCell(row, 4))
+		if err != nil {
+			return rowErr("router enabled", err)
+		}
+		vals := make([]int64, 6)
+		for i := range vals {
+			vals[i], err = v2Int(rowCell(row, 5+i))
+			if err != nil {
+				return rowErr("router integer", err)
+			}
+		}
+		sf.Routers = append(sf.Routers, &RouterKey{
+			ID: id, Label: label, KeyHash: keyHash, KeyPrefix: keyPrefix, Enabled: enabled,
+			TokenLimit: vals[0], RequestLimit: vals[1], ExpiresAt: vals[2],
+			TokensUsed: vals[3], RequestsUsed: vals[4], CreatedAt: vals[5],
+		})
+	}
+	for _, row := range v2.E {
+		ts, err := v2Int(rowCell(row, 0))
+		if err != nil {
+			return rowErr("event ts", err)
+		}
+		model, err := d.str(rowCell(row, 1))
+		if err != nil {
+			return rowErr("event model", err)
+		}
+		actual, err := d.str(rowCell(row, 2))
+		if err != nil {
+			return rowErr("event actual model", err)
+		}
+		provider, err := d.str(rowCell(row, 3))
+		if err != nil {
+			return rowErr("event provider", err)
+		}
+		up, err := d.str(rowCell(row, 4))
+		if err != nil {
+			return rowErr("event upstream", err)
+		}
+		router, err := d.str(rowCell(row, 5))
+		if err != nil {
+			return rowErr("event router", err)
+		}
+		prompt, err := v2Int(rowCell(row, 6))
+		if err != nil {
+			return rowErr("event prompt tokens", err)
+		}
+		comp, err := v2Int(rowCell(row, 7))
+		if err != nil {
+			return rowErr("event completion tokens", err)
+		}
+		total, err := v2Int(rowCell(row, 8))
+		if err != nil {
+			return rowErr("event total tokens", err)
+		}
+		status, err := d.str(rowCell(row, 9))
+		if err != nil {
+			return rowErr("event status", err)
+		}
+		lat, err := v2Int(rowCell(row, 10))
+		if err != nil {
+			return rowErr("event latency", err)
+		}
+		sf.Events = append(sf.Events, &Event{
+			TS: ts, Model: model, ActualModel: actual, Provider: provider, UpstreamID: up,
+			RouterID: router, PromptTokens: prompt, CompTokens: comp, TotalTokens: total,
+			Status: status, LatencyMS: lat,
+		})
+	}
+	for _, row := range v2.C {
+		id, err := d.str(rowCell(row, 0))
+		if err != nil {
+			return rowErr("provider id", err)
+		}
+		label, err := d.str(rowCell(row, 1))
+		if err != nil {
+			return rowErr("provider label", err)
+		}
+		url, err := d.str(rowCell(row, 2))
+		if err != nil {
+			return rowErr("provider url", err)
+		}
+		so, err := v2Bool(rowCell(row, 3))
+		if err != nil {
+			return rowErr("provider flag", err)
+		}
+		sf.CustomProviders = append(sf.CustomProviders, &CustomProvider{ID: id, Label: label, BaseURL: url, SystemOne: so})
+	}
+	for _, row := range v2.A {
+		id, err := d.str(rowCell(row, 0))
+		if err != nil {
+			return rowErr("account id", err)
+		}
+		username, err := d.str(rowCell(row, 1))
+		if err != nil {
+			return rowErr("account username", err)
+		}
+		role, err := d.str(rowCell(row, 2))
+		if err != nil {
+			return rowErr("account role", err)
+		}
+		salt, err := d.str(rowCell(row, 3))
+		if err != nil {
+			return rowErr("account salt", err)
+		}
+		passHash, err := d.str(rowCell(row, 4))
+		if err != nil {
+			return rowErr("account hash", err)
+		}
+		iterations, err := v2Int(rowCell(row, 5))
+		if err != nil {
+			return rowErr("account iterations", err)
+		}
+		kdf, err := d.str(rowCell(row, 6))
+		if err != nil {
+			return rowErr("account kdf", err)
+		}
+		enabled, err := v2Bool(rowCell(row, 7))
+		if err != nil {
+			return rowErr("account enabled", err)
+		}
+		created, err := v2Int(rowCell(row, 8))
+		if err != nil {
+			return rowErr("account created", err)
+		}
+		sf.Accounts = append(sf.Accounts, &Account{ID: id, Username: username, Role: role, Salt: salt, PassHash: passHash, Iterations: int(iterations), KDF: kdf, Enabled: enabled, CreatedAt: created})
+	}
+	for _, row := range v2.SS {
+		tokenHash, err := d.str(rowCell(row, 0))
+		if err != nil {
+			return rowErr("session token", err)
+		}
+		id, err := d.str(rowCell(row, 1))
+		if err != nil {
+			return rowErr("session id", err)
+		}
+		username, err := d.str(rowCell(row, 2))
+		if err != nil {
+			return rowErr("session username", err)
+		}
+		role, err := d.str(rowCell(row, 3))
+		if err != nil {
+			return rowErr("session role", err)
+		}
+		bootstrap, err := v2Bool(rowCell(row, 4))
+		if err != nil {
+			return rowErr("session bootstrap", err)
+		}
+		bootstrapHash, err := d.str(rowCell(row, 5))
+		if err != nil {
+			return rowErr("session bootstrap hash", err)
+		}
+		created, err := v2Int(rowCell(row, 6))
+		if err != nil {
+			return rowErr("session created", err)
+		}
+		expires, err := v2Int(rowCell(row, 7))
+		if err != nil {
+			return rowErr("session expires", err)
+		}
+		sf.Sessions = append(sf.Sessions, &SessionRecord{TokenHash: tokenHash, ID: id, Username: username, Role: role, Bootstrap: bootstrap, BootstrapHash: bootstrapHash, CreatedAt: created, ExpiresAt: expires})
+	}
+	if len(v2.H) > 0 {
+		sf.HiddenModels = make(map[string]bool, len(v2.H))
+		for _, ref := range v2.H {
+			if int(ref) >= len(d.strs) {
+				return rowErr("hidden model", errors.New("string reference out of range"))
+			}
+			if name := d.strs[ref]; name != "" {
+				sf.HiddenModels[name] = true
+			}
+		}
+	}
+	return sf, nil
+}
+
+func decodeStoreReader(r io.Reader, label string) (storeFile, bool, error) {
+	br := bufio.NewReaderSize(r, 32<<10)
+	sig, _ := br.Peek(2)
+	if len(sig) == 0 {
+		return storeFile{Version: 1}, false, nil
+	}
+	if len(sig) == 2 && sig[0] == 0x1f && sig[1] == 0x8b {
+		gz, err := gzip.NewReader(br)
+		if err != nil {
+			return storeFile{}, false, fmt.Errorf("corrupt data file %s: %w", label, err)
+		}
+		defer gz.Close()
+		dec := json.NewDecoder(bufio.NewReaderSize(gz, 32<<10))
+		dec.UseNumber()
+		var v2 storeFileV2
+		if err := dec.Decode(&v2); err != nil {
+			return storeFile{}, false, fmt.Errorf("corrupt data file %s: %w", label, err)
+		}
+		var trailing any
+		if err := dec.Decode(&trailing); err != io.EOF {
+			return storeFile{}, false, fmt.Errorf("corrupt data file %s: trailing data", label)
+		}
+		sf, err := decodeStoreV2(&v2)
+		if err != nil {
+			return storeFile{}, false, fmt.Errorf("corrupt data file %s: %w", label, err)
+		}
+		return sf, false, nil
+	}
+	var sf storeFile
+	dec := json.NewDecoder(br)
+	if err := dec.Decode(&sf); err != nil {
+		if errors.Is(err, io.EOF) {
+			return storeFile{Version: 1}, false, nil
+		}
+		return storeFile{}, false, fmt.Errorf("corrupt data file %s: %w", label, err)
+	}
+	var trailing json.RawMessage
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return storeFile{}, false, fmt.Errorf("corrupt data file %s: trailing data", label)
+	}
+	return sf, true, nil
+}
+
 func LoadStore(path string, masterKey []byte) (*Store, error) {
 	s := &Store{path: path, masterKey: masterKey, indexStale: true}
 	// Stream-decode from a small buffer so loading a large data.json does not
@@ -805,17 +1453,13 @@ func LoadStore(path string, masterKey []byte) (*Store, error) {
 			return nil, fmt.Errorf("secure data file %s: %w", path, err)
 		}
 	}
-	dec := json.NewDecoder(bufio.NewReaderSize(f, 32<<10))
-	if err := dec.Decode(&s.data); err != nil {
-		if errors.Is(err, io.EOF) {
-			s.data.Version = 1
-			return s, nil
-		}
-		return nil, fmt.Errorf("corrupt data file %s: %w", path, err)
+	data, legacy, err := decodeStoreReader(f, path)
+	if err != nil {
+		return nil, err
 	}
-	var trailing json.RawMessage
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return nil, fmt.Errorf("corrupt data file %s: trailing data", path)
+	s.data = data
+	if legacy {
+		s.dirty = true // migrate plain JSON to compact gzip format on next flush
 	}
 	// Migrate any legacy plaintext secrets to ciphertext, then drop them.
 	for _, k := range s.data.Upstream {
@@ -1027,7 +1671,18 @@ func writeStoreSnapshot(path string, snap *storeFile) error {
 		return err
 	}
 	bw := bufio.NewWriterSize(f, 32<<10)
-	if err := json.NewEncoder(bw).Encode(snap); err != nil {
+	gz, err := gzip.NewWriterLevel(bw, gzip.BestSpeed)
+	if err != nil {
+		cleanup()
+		return err
+	}
+	v2 := encodeStoreV2(snap)
+	if err := json.NewEncoder(gz).Encode(&v2); err != nil {
+		_ = gz.Close()
+		cleanup()
+		return err
+	}
+	if err := gz.Close(); err != nil {
 		cleanup()
 		return err
 	}

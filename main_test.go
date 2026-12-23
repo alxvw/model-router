@@ -53,6 +53,27 @@ func setup(t *testing.T) (*Server, *Store, *httptest.Server) {
 	return newApp(t, "")
 }
 
+func decodeDataFile(t *testing.T, path string) (storeFile, []byte) {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("open data file: %v", err)
+	}
+	defer f.Close()
+	sf, legacy, err := decodeStoreReader(f, path)
+	if err != nil {
+		t.Fatalf("decode data file: %v", err)
+	}
+	if legacy {
+		t.Fatalf("data file %s was not rewritten in compressed v2 format", path)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read data file: %v", err)
+	}
+	return sf, b
+}
+
 func doReq(t *testing.T, method, url, body string, headers map[string]string, basicUser, basicPass string) (int, http.Header, string) {
 	t.Helper()
 	var rdr io.Reader
@@ -817,14 +838,11 @@ func TestUpstreamKeysProbeAndModels(t *testing.T) {
 	if err := store.Flush(); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read data.json: %v", err)
-	}
+	sf, raw := decodeDataFile(t, path)
 	if strings.Contains(string(raw), "good-secret-1") {
 		t.Fatal("plaintext secret found in data.json")
 	}
-	if !strings.Contains(string(raw), "enc:v1:") {
+	if len(sf.Upstream) == 0 || !strings.HasPrefix(sf.Upstream[0].SecretEnc, "enc:v1:") {
 		t.Fatal("encrypted secret missing from data.json")
 	}
 	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
@@ -1014,11 +1032,11 @@ func TestRouterKeysCRUD(t *testing.T) {
 	if err := store.Flush(); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
-	raw, _ := os.ReadFile(store.path)
+	sf, raw := decodeDataFile(t, store.path)
 	if strings.Contains(string(raw), created.Key) {
 		t.Fatal("full router key stored in data.json")
 	}
-	if !strings.Contains(string(raw), hashKey(created.Key)) {
+	if len(sf.Routers) == 0 || sf.Routers[0].KeyHash != hashKey(created.Key) {
 		t.Fatal("router key hash missing from data.json")
 	}
 	id := created.RouterKey.ID
@@ -1488,11 +1506,17 @@ func TestRouterKeyAuthAndLimits(t *testing.T) {
 	if err := store.Flush(); err != nil {
 		t.Fatalf("Flush: %v", err)
 	}
-	raw, _ := os.ReadFile(store.path)
+	sf, raw := decodeDataFile(t, store.path)
 	if strings.Contains(string(raw), full) {
 		t.Fatal("full router key stored in data.json")
 	}
-	if !strings.Contains(string(raw), hashKey(full)) {
+	foundHash := false
+	for _, rk := range sf.Routers {
+		if rk.KeyHash == hashKey(full) {
+			foundHash = true
+		}
+	}
+	if !foundHash {
 		t.Fatal("router key hash missing from data.json")
 	}
 	// Counters recorded on the router key.
@@ -2181,8 +2205,14 @@ func TestMCP(t *testing.T) {
 	if strings.Contains(raw, "good-mcp-secret") {
 		t.Fatalf("add_provider_key leaked secret: %s", raw)
 	}
-	rawData, _ := os.ReadFile(store.path)
-	if !strings.Contains(string(rawData), "enc:v1:") || strings.Contains(string(rawData), "good-mcp-secret") {
+	sf, rawData := decodeDataFile(t, store.path)
+	foundEnc := false
+	for _, uk := range sf.Upstream {
+		if strings.HasPrefix(uk.SecretEnc, "enc:v1:") {
+			foundEnc = true
+		}
+	}
+	if !foundEnc || strings.Contains(string(rawData), "good-mcp-secret") {
 		t.Fatal("mcp-added secret not encrypted in data.json")
 	}
 	_, _, raw = toolCall("admin", "bootstrap-secret-1", "list_provider_keys", `{}`)
@@ -2609,11 +2639,15 @@ func TestSessionsPersistAcrossRestart(t *testing.T) {
 	}
 
 	// data.json holds SHA-256 hashes of session tokens, never the cookie values.
-	raw, _ := os.ReadFile(path)
+	sf, raw := decodeDataFile(t, path)
 	if strings.Contains(string(raw), boot.Value) || strings.Contains(string(raw), view.Value) {
 		t.Fatal("raw session token stored in data.json")
 	}
-	if !strings.Contains(string(raw), hashKey(boot.Value)) || !strings.Contains(string(raw), hashKey(view.Value)) {
+	hashes := map[string]bool{}
+	for _, sess := range sf.Sessions {
+		hashes[sess.TokenHash] = true
+	}
+	if !hashes[hashKey(boot.Value)] || !hashes[hashKey(view.Value)] {
 		t.Fatal("session token hashes missing from data.json")
 	}
 
@@ -4679,14 +4713,7 @@ func TestFlushSerializesAndKeepsDirtyOnFailure(t *testing.T) {
 	if err := store.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var sf storeFile
-	if err := json.Unmarshal(b, &sf); err != nil {
-		t.Fatalf("persisted JSON invalid: %v", err)
-	}
+	sf, _ := decodeDataFile(t, path)
 	if len(sf.Events) != 81 {
 		t.Fatalf("persisted events = %d, want 81", len(sf.Events))
 	}
@@ -5152,6 +5179,105 @@ func TestPBKDF2Vector(t *testing.T) {
 	}
 }
 
+func TestStoreV2CompactRoundTrip(t *testing.T) {
+	store, path, master := tempStore(t)
+	prov := store.AddCustomProvider("Compact Provider", "https://compact.example.test/v1", true)
+	key, err := store.AddUpstream("compact key", prov.ID, "sk-compact-secret", "https://compact.example.test/v1", 11, 22)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	store.mu.Lock()
+	for _, k := range store.data.Upstream {
+		if k.ID != key.ID {
+			continue
+		}
+		k.Enabled = true
+		k.TokensUsed = 123
+		k.RequestsUsed = 4
+		k.Status = "ok"
+		k.LastError = "last warning"
+		k.LatencyMS = 321
+		k.LastChecked = now
+		k.CooldownUntil = now + 60
+		k.DownSince = 0
+		k.NextProbe = 0
+		k.SkipVerifyUntil = now + 120
+		k.Failures = 2
+		k.Successes = 3
+		k.CreatedAt = now - 1000
+		k.Models = []string{"model-a", "model-b", "model-c"}
+		k.ModelChecks = map[string]ModelCheck{
+			"model-a": {Status: "ok", CheckedAt: now},
+			"model-b": {Status: "unavailable", Error: "model rejected", CheckedAt: now - 50},
+			"extra-c": {Status: "error", Error: "timeout", CheckedAt: 0},
+		}
+		k.ModelTPS = map[string]float64{"model-a": 42.5, "model-b": retrySlowTPS, "zero-model": 0}
+		k.ModelBench = map[string]BenchResult{"model-a": {TTFTMS: 88, TPS: 42.5, At: now - 10}, "model-c": {TTFTMS: 0, TPS: 0, At: 0}}
+	}
+	store.mu.Unlock()
+	if err := store.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) < 2 || raw[0] != 0x1f || raw[1] != 0x8b {
+		t.Fatalf("persisted data is not gzip: prefix=%x", raw[:min(4, len(raw))])
+	}
+	sf, _ := decodeDataFile(t, path)
+	if len(sf.Upstream) != 1 {
+		t.Fatalf("decoded upstream count=%d", len(sf.Upstream))
+	}
+	reloaded, err := LoadStore(path, master)
+	if err != nil {
+		t.Fatalf("reload v2: %v", err)
+	}
+	if len(reloaded.data.Upstream) != 1 || len(reloaded.data.CustomProviders) != 1 || len(reloaded.data.Routers) != 0 {
+		t.Fatalf("reloaded top-level = %+v", reloaded.data)
+	}
+	rk := reloaded.data.Upstream[0]
+	if rk.ID != key.ID || rk.Label != "compact key" || rk.Provider != prov.ID || rk.SecretEnc != key.SecretEnc ||
+		rk.BaseURL != "https://compact.example.test/v1" || !rk.Enabled ||
+		rk.TokenLimit != 11 || rk.RequestLimit != 22 || rk.TokensUsed != 123 || rk.RequestsUsed != 4 ||
+		rk.Status != "ok" || rk.LastError != "last warning" || rk.LatencyMS != 321 ||
+		rk.LastChecked != now || rk.CooldownUntil != now+60 || rk.SkipVerifyUntil != now+120 ||
+		rk.Failures != 2 || rk.Successes != 3 || rk.CreatedAt != now-1000 {
+		t.Fatalf("reloaded upstream = %+v", rk)
+	}
+	if strings.Join(rk.Models, ",") != "model-a,model-b,model-c" {
+		t.Fatalf("reloaded models = %v", rk.Models)
+	}
+	if rk.ModelChecks["model-a"] != (ModelCheck{Status: "ok", CheckedAt: now}) ||
+		rk.ModelChecks["model-b"] != (ModelCheck{Status: "unavailable", Error: "model rejected", CheckedAt: now - 50}) ||
+		rk.ModelChecks["extra-c"] != (ModelCheck{Status: "error", Error: "timeout"}) {
+		t.Fatalf("reloaded checks = %+v", rk.ModelChecks)
+	}
+	if rk.ModelTPS["model-a"] != 42.5 || rk.ModelTPS["model-b"] != retrySlowTPS {
+		t.Fatalf("reloaded tps = %+v", rk.ModelTPS)
+	}
+	if v, ok := rk.ModelTPS["zero-model"]; !ok || v != 0 {
+		t.Fatalf("reloaded zero tps = %v, %v", v, ok)
+	}
+	if rk.ModelBench["model-a"] != (BenchResult{TTFTMS: 88, TPS: 42.5, At: now - 10}) {
+		t.Fatalf("reloaded bench = %+v", rk.ModelBench)
+	}
+	if b, ok := rk.ModelBench["model-c"]; !ok || b != (BenchResult{}) {
+		t.Fatalf("reloaded zero bench = %+v, %v", b, ok)
+	}
+	// Corrupt compressed data fails loudly rather than resetting the store.
+	bad := append([]byte(nil), raw...)
+	bad[len(bad)-5] ^= 0xff
+	badPath := filepath.Join(t.TempDir(), "data.json")
+	if err := os.WriteFile(badPath, bad, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadStore(badPath, master); err == nil || !strings.Contains(err.Error(), "corrupt data file") {
+		t.Fatalf("corrupt gzip load err = %v", err)
+	}
+}
+
 func TestConfigBackupExportImport(t *testing.T) {
 	_, srcStore, ts := newApp(t, "bootstrap-secret-1")
 
@@ -5307,11 +5433,14 @@ func TestConfigBackupExportImport(t *testing.T) {
 	if code, _, body := doReq(t, http.MethodPost, tsDst.URL+"/api/config/export", `{"password":"backup-pass-999"}`, nil, "backupuser", "backup-pass-1"); code != 403 {
 		t.Fatalf("imported operator export = %d %q", code, body)
 	}
-	raw, err := os.ReadFile(dstPath)
-	if err != nil {
-		t.Fatalf("read target data: %v", err)
+	sf, raw := decodeDataFile(t, dstPath)
+	foundEnc := false
+	for _, uk := range sf.Upstream {
+		if strings.HasPrefix(uk.SecretEnc, "enc:v1:") {
+			foundEnc = true
+		}
 	}
-	if strings.Contains(string(raw), "sk-backup-secret") || !strings.Contains(string(raw), "enc:v1:") {
+	if strings.Contains(string(raw), "sk-backup-secret") || !foundEnc {
 		t.Fatal("imported secret not encrypted in target data.json")
 	}
 	if fi, err := os.Stat(dstPath); err != nil || fi.Mode().Perm() != 0o600 {

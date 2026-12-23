@@ -69,10 +69,13 @@ attribution; both files are embedded and served at `/license` and
   idle keys before TPS. Transports allow 64 idle / 16 per host, HTTP/2,
   GCPercent 100 / 128 MB soft heap limit. Short (<10m) recovery (probe, request
   or verify) sets `SkipVerifyUntil = now+10m`; `resumeUnverified` skips keys
-  until then. `LoadStore` stream-decodes `data.json`; `Flush` serializes via
-  `flushMu`, snapshots under the lock and streams JSON to `.tmp` through a
-  32 KiB buffer outside the lock, restoring `dirty` if a write fails. HTTP
-  server sets a 60s `ReadTimeout` and 1 MiB header cap.
+  until then. `data.json` is gzip (BestSpeed) compressed compact v2 JSON with a
+  shared string table and positional rows (schema `storeFileV2`); `LoadStore`
+  still reads legacy plain v1 JSON and marks it dirty to migrate on flush;
+  `ExportConfig`/backups remain logical JSON. `Flush` serializes via `flushMu`,
+  snapshots under the lock and streams v2 JSON through gzip into `.tmp` through
+  a 32 KiB buffer outside the lock, restoring `dirty` if a write fails. HTTP
+  server sets a 60s `ReadTimeout` and 64 KiB header cap.
 - **Throughput:** `RecordThroughput` keeps an EWMA of completion tokens/sec per
   key+raw model (`UpstreamKey.ModelTPS`, ignored for <3 tokens or <20 ms).
   `CandidatesFor()` ranks available candidates by `Attempt.TPS` descending

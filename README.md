@@ -242,7 +242,8 @@ Everything is embedded in the binary — `ui.html`, `login.html`, `favicon.svg`,
 ## Security
 
 - Provider secrets are **AES-256-GCM encrypted** (`enc:v1:`) in `data.json`
-  (mode `0600`) and never returned (masked `••••last4` only; short secrets are
+  (mode `0600`, gzip-compressed compact v2 JSON) and never returned (masked
+  `••••last4` only; short secrets are
   not revealed). The master key comes from `MODELROUTER_MASTER_KEY` (64 hex
   chars or passphrase hashed with SHA-256) or is generated into `master.key`
   (0600) beside `data.json`. Startup rejects undecryptable keys and tightens
@@ -441,11 +442,13 @@ thinking modes, benchmark fallback, concurrency and license endpoints. See
 
 **Known limits:** token counts fall back to chars/4 estimates when a provider
 omits `usage`; Anthropic/Responses translations drop output reasoning blocks,
-documents and server tools; `data.json` is the whole database (don't hand-edit
-while running); an unclean shutdown can lose up to `FLUSH_INTERVAL` (default
-15m) of runtime history/counters/health state; existing legacy accounts keep
-their old SHA-256 hash until a password reset; duplicate provider secrets (same
-provider + key) are rejected.
+documents and server tools; `data.json` is the whole database, stored as
+gzip-compressed compact v2 JSON with a shared string table and positional rows
+(legacy plain JSON is migrated automatically; older binaries cannot read v2,
+and the file is not hand-editable while running); an unclean shutdown can lose
+up to `FLUSH_INTERVAL` (default 15m) of runtime history/counters/health state;
+existing legacy accounts keep their old SHA-256 hash until a password reset;
+duplicate provider secrets (same provider + key) are rejected.
 
 ## License
 
