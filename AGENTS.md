@@ -249,8 +249,11 @@ attribution; both files are embedded and served at `/license` and
 
 ## Security invariants (do not break)
 
-- Provider keys: AES-256-GCM (`enc:v1:`) in `data.json` (0600); master key from
-  `MODELROUTER_MASTER_KEY` or `master.key` (0600) beside the data file. Never
+- Provider keys: AES-256-GCM (`enc:v2:` with AAD bound to the record id;
+  legacy `enc:v1:` migrates on load) in `data.json` (0600); master key from
+  `MODELROUTER_MASTER_KEY` (64-hex or PBKDF2-stretched passphrase using
+  `master.salt`, with startup migration from the old unsalted SHA-256
+  passphrase key) or `master.key` (0600) beside the data file. Never
   store or return plaintext secrets (UI/MCP/APIs show masked `••••last4` only).
   API keys are optional: blank means a keyless provider (OVHcloud free models,
   LLM7.io, Kilo free pool) — every upstream request helper (`probeOne`,
@@ -270,11 +273,24 @@ attribution; both files are embedded and served at `/license` and
   derivations for unknown/disabled usernames.
 - Transport/CSRF: default `HOST=127.0.0.1`; `HOST=0.0.0.0` is explicit. Cookies
   are `HttpOnly`, `SameSite=Strict`, `Secure` under built-in HTTPS.
-  Mutations require same-origin `Origin`/`Sec-Fetch-Site` and JSON
-  `Content-Type`; Host must match `ALLOWED_HOSTS`/bind address; JSON responses
-  are `no-store`/`nosniff`; HTML has CSP `frame-ancestors 'none'`,
-  `X-Frame-Options: DENY`, `Permissions-Policy`; HSTS when TLS/secure cookies
-  are active. Optional `TLS_CERT`/`TLS_KEY` enables HTTPS.
+  Mutations require full same-origin `Origin`/`Sec-Fetch-Site`/`Referer`
+  validation (cookie-authenticated browser writes must provide one; headerless
+  Basic/router-key clients remain allowed), duplicate `Origin`/`Sec-Fetch-Site`/
+  `Content-Type`/`Authorization` headers are rejected, and JSON
+  `Content-Type` is required for `/api`, `/mcp`, `/v1`; Host must match
+  `ALLOWED_HOSTS`/bind address; JSON responses are `no-store`/`nosniff`; HTML
+  uses hash-based CSP hashes (`htmlCSP`, no script/style/style-attr
+  `'unsafe-inline'`), `frame-ancestors 'none'`, `X-Frame-Options: DENY`,
+  `Permissions-Policy`; HSTS when TLS/secure
+  cookies are active. Optional `TLS_CERT`/`TLS_KEY` enables HTTPS. `/healthz`
+  and `/favicon.svg` are GET/HEAD only, `/healthz` returns only `status`, and
+  route-level errors use Anthropic/SystemOne shapes on those `/v1` endpoints.
+  Login uses a bounded 8 KiB form parser with control-char/UTF-8 rejection;
+  auth throttling uses sliding 5-minute windows with capped 15-minute lockouts
+  and `Retry-After` (fixed bootstrap failure bucket even with legacy
+  any-username bootstrap login), and invalid `/v1` router-key attempts are
+  rate-limited per IP. `reqSem` caps total in-flight requests; write deadlines
+  and upstream stream idle timeouts are bounded.
 - Upstream SSRF: `validBaseURL` rejects credentials/query/fragment; upstream
   dialer blocks loopback/private/link-local/metadata/CGNAT/benchmarking/
   documentation/broadcast IPs unless `ALLOW_PRIVATE_UPSTREAMS=1`; redirects
@@ -309,8 +325,9 @@ attribution; both files are embedded and served at `/license` and
 ## Config (env)
 
 `HOST` (default `127.0.0.1`), `PORT` (default `8471`), `DATA_DIR`/`DATA_FILE`,
-`MODELROUTER_MASTER_KEY` (64-hex recommended; non-hex passphrases are hashed
-with unsalted SHA-256), `ADMIN_PASSWORD` (unset = generated per run, written
+`MODELROUTER_MASTER_KEY` (64-hex recommended; non-hex passphrases use
+PBKDF2 plus `master.salt`, legacy unsalted data migrates on startup),
+`ADMIN_PASSWORD` (unset = generated per run, written
 to `<data dir>/bootstrap-password.txt` 0600), `ALLOW_OPEN_V1`,
 `ALLOW_PRIVATE_UPSTREAMS`, `ALLOWED_HOSTS`, `TLS_CERT`/`TLS_KEY`,
 `PROBE_INTERVAL` (5m), `PROBE_TIMEOUT` (10s),

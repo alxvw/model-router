@@ -75,8 +75,8 @@ docker run -d --name model-router -p 127.0.0.1:8471:8471 \
 Both examples require a strong `ADMIN_PASSWORD` (set it in `.env`/the
 environment; `.env*` files are git/docker-ignored). They also pass
 `MODELROUTER_MASTER_KEY` through when set; leave it empty to generate
-`master.key` inside the volume (back that file up), or set a fixed 64-hex key
-(a random passphrase is hashed with unsalted SHA-256, so use a strong one).
+`master.key` inside the volume (back that file up), or set a strong 64-hex key or random passphrase (passphrases are stretched with
+PBKDF2-HMAC-SHA256 using `master.salt` inside the volume; back up both).
 Both publish port `8471` on loopback only by default. To expose it on the LAN
 or through a reverse proxy, change the port mapping to `8471:8471` (or your
 proxy's address), set `ALLOWED_HOSTS` to the exact IP/domain clients use, and
@@ -144,7 +144,7 @@ exists (unless `ALLOW_OPEN_V1=1` is explicitly set for a local-only opt-in).
 | `POST /v1/systemone` | System One proxy for Kilo Code / System-One custom providers |
 | `POST /mcp` | MCP server (HTTP Basic or session auth) |
 | `GET /license`, `GET /third-party-notices` | WTFPL v2 license and trademark notice |
-| `GET /healthz` | Liveness |
+| `GET /healthz` | Liveness (`status` only; GET/HEAD) |
 
 - Responses carry `X-Model-Router-Actual-Model`, `-Provider` and `-Upstream-Key`.
 - Canonical model ids are accepted with or without the UI's `(available/total)`
@@ -248,31 +248,39 @@ Everything is embedded in the binary — `ui.html`, `login.html`, `favicon.svg`,
 
 ## Security
 
-- Provider secrets are **AES-256-GCM encrypted** (`enc:v1:`) in `data.json`
-  (mode `0600`, gzip-compressed compact v2 JSON) and never returned (masked
-  `••••last4` only; short secrets are
-  not revealed). The master key comes from `MODELROUTER_MASTER_KEY` (64 hex
-  chars, or a strong passphrase hashed with unsalted SHA-256) or is generated into `master.key`
-  (0600) beside `data.json`. Startup rejects undecryptable keys and tightens
-  loose file modes; back up master key + data together.
+- Provider secrets are **AES-256-GCM encrypted** (`enc:v2:` with AAD bound to
+  the provider-key record id; legacy `enc:v1:` is migrated on load) in
+  `data.json` (mode `0600`, gzip-compressed compact v2 JSON) and never returned
+  (masked `••••last4` only; secrets shorter than 12 characters are not
+  revealed). The master key comes from `MODELROUTER_MASTER_KEY` (64 hex chars
+  recommended; other values are stretched with PBKDF2-HMAC-SHA256 using
+  `master.salt`, with automatic migration of older unsalted passphrase data)
+  or is generated into `master.key` (0600) beside `data.json`. Startup rejects
+  undecryptable keys and tightens loose file modes; back up master key +
+  `master.salt` + data together.
 - Router keys are stored as SHA-256 hashes only; full key shown once. Browser
   session tokens are stored as SHA-256 hashes; bootstrap sessions are bound to
-  the current `ADMIN_PASSWORD` (rotation/restart with a new generated password
-  invalidates them). Disabling an account or importing a config clears its
-  sessions. Legacy `viewer` accounts are disabled instead of upgraded.
+  an HMAC fingerprint of the current `ADMIN_PASSWORD` (rotation/restart with a
+  new generated password invalidates them). Disabling an account or importing a
+  config clears its sessions. Legacy `viewer` accounts are disabled instead of
+  upgraded. Successful logins upgrade legacy password hashes to PBKDF2.
 - Account passwords use PBKDF2-HMAC-SHA256 (210k iterations) for new/reset
-  accounts; legacy salted iterated SHA-256 (100k) accounts still verify. Never
-  stored or returned in plaintext.
+  accounts; legacy salted iterated SHA-256 (100k) accounts still verify and are
+  rehashed on successful login. Never stored or returned in plaintext.
 - UI always requires login; cookies are `HttpOnly`, `SameSite=Strict`, and
   `Secure` under built-in HTTPS. HTML routes trust only the
   session cookie; API/MCP clients may use HTTP Basic. Mutating requests require
-  same-origin `Origin`/`Sec-Fetch-Site` and JSON `Content-Type`, and a Host
-  allowlist when bound to a non-wildcard address (`ALLOWED_HOSTS` behind a
-  proxy). Login/Basic checks are throttled and use dummy hashes for unknown
-  users.
-- Security headers: CSP with `frame-ancestors 'none'`, `X-Frame-Options: DENY`,
+  a valid full same-origin `Origin`/`Sec-Fetch-Site`/`Referer` signal (cookie
+  authenticated browser writes must provide one), no duplicate security
+  headers, and JSON `Content-Type` for API/MCP/v1; Host must match
+  `ALLOWED_HOSTS`/bind address. Login/Basic checks use sliding failure windows,
+  bounded login forms, capped lockouts with `Retry-After`, and dummy PBKDF2
+  hashes for unknown users; invalid `/v1` router keys are rate-limited per IP.
+- Security headers: hash-based CSP for inline scripts/styles (no
+  `script-src`/`style-src` `'unsafe-inline'`), `frame-ancestors 'none'`, `X-Frame-Options: DENY`,
   `nosniff`, `Referrer-Policy`, `Permissions-Policy`, `Cache-Control: no-store`
-  on JSON, plus HSTS when built-in HTTPS is active.
+  on JSON, plus HSTS when built-in HTTPS is active. Streaming responses use
+  bounded upstream idle timeouts and per-write response deadlines.
 - `/v1` fails closed while no router keys exist; `ALLOW_OPEN_V1=1` is an
   explicit local-only opt-in. Request limits are reserved at auth time.
 - Upstream requests reject credentials/query/fragment in base URLs, block
@@ -395,7 +403,7 @@ TokenRouter.io `https://api.tokenrouter.io/v1`, Zhipu international
 |---|---|---|
 | `HOST` / `PORT` | `127.0.0.1` / `8471` | Listen address/port. The Docker image sets `HOST=0.0.0.0` inside the container; the supplied Compose/run commands publish it on loopback only |
 | `DATA_DIR` / `DATA_FILE` | `./data` / `$DATA_DIR/data.json` | State file location (`DATA_FILE`, when set, overrides `DATA_DIR`) |
-| `MODELROUTER_MASTER_KEY` | generated `master.key` | Master key (64 hex chars, or a strong passphrase — non-hex values are hashed with unsalted SHA-256) |
+| `MODELROUTER_MASTER_KEY` | generated `master.key` | Master key (64 hex chars recommended, or a passphrase stretched with PBKDF2-HMAC-SHA256 using `master.salt`; older unsalted passphrase data migrates on startup) |
 | `ADMIN_PASSWORD` | generated per run (`<data dir>/bootstrap-password.txt`, 0600) | Bootstrap admin password; set a strong value for stable/Compose deployments |
 | `ALLOW_OPEN_V1` | off | Explicit opt-in to unauthenticated `/v1` while zero router keys exist (local only; unsafe on public networks) |
 | `ALLOW_PRIVATE_UPSTREAMS` | off | Allow loopback/private/link-local upstream base URLs (blocks SSRF by default) |
@@ -423,10 +431,15 @@ make              # native; cross-compile: amd64 / armv7 / arm64
   `Host` header, set `ALLOWED_HOSTS=your.domain`, and keep port
   `8471` bound to `127.0.0.1`. For streaming, configure HTTP/1.1, disable
   proxy buffering (`proxy_buffering off` in nginx), and allow a sufficient
-  read timeout. Prefer built-in HTTPS (`TLS_CERT`/`TLS_KEY` plus
-  `HOST=0.0.0.0`) when possible: behind a TLS-terminating proxy the app cannot
-  see TLS, so set HSTS at the proxy and rewrite `Set-Cookie` to add `Secure`.
-  Do not expose plain HTTP directly to the internet.
+  read timeout. The fronting proxy must also reject ambiguous HTTP framing
+  (Content-Length plus Transfer-Encoding, bare-LF request lines, obsolete
+  header folding, absolute-form targets) and duplicate security headers; the
+  Go server rejects duplicate `Origin`, `Sec-Fetch-Site`, `Content-Type` and
+  `Authorization` headers at the handler boundary. Prefer built-in HTTPS
+  (`TLS_CERT`/`TLS_KEY` plus `HOST=0.0.0.0`) when possible: behind a
+  TLS-terminating proxy the app cannot see TLS, so set HSTS at the proxy and
+  rewrite `Set-Cookie` to add `Secure`. Do not expose plain HTTP directly to
+  the internet.
 - **Docker / GHCR:** GitHub Actions (`.github/workflows/ghcr.yml`) runs the
   formatting/vet/test gate and then publishes multi-arch `linux/amd64`,
   `linux/arm64` and `linux/arm/v7` images to `ghcr.io/alxvw/model-router` on

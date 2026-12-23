@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -441,12 +442,11 @@ func TestHealthz(t *testing.T) {
 	}
 	var got struct {
 		Status string `json:"status"`
-		Time   int64  `json:"time"`
 	}
 	if err := json.Unmarshal([]byte(body), &got); err != nil {
 		t.Fatalf("body %q: %v", body, err)
 	}
-	if got.Status != "ok" || got.Time <= 0 {
+	if got.Status != "ok" || strings.Contains(body, `"time"`) {
 		t.Fatalf("healthz = %+v", got)
 	}
 }
@@ -501,14 +501,18 @@ func TestLoginPageAndSessions(t *testing.T) {
 		t.Fatalf("login content-type = %q", ct)
 	}
 	for k, v := range map[string]string{
-		"Cache-Control":           "no-store",
-		"X-Content-Type-Options":  "nosniff",
-		"Referrer-Policy":         "strict-origin-when-cross-origin",
-		"Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
+		"Cache-Control":          "no-store",
+		"X-Content-Type-Options": "nosniff",
+		"Referrer-Policy":        "strict-origin-when-cross-origin",
 	} {
 		if got := resp.Header.Get(k); got != v {
 			t.Fatalf("login header %s = %q, want %q", k, got, v)
 		}
+	}
+	csp := resp.Header.Get("Content-Security-Policy")
+	if !strings.Contains(csp, "frame-ancestors 'none'") || !strings.Contains(csp, "script-src 'self' 'sha256-") ||
+		!strings.Contains(csp, "style-src 'self' 'sha256-") || strings.Contains(csp, "unsafe-inline") {
+		t.Fatalf("login CSP = %q", csp)
 	}
 	for _, needle := range []string{`method="post"`, `action="/login"`, `name="username"`, `name="password"`, `type="password"`, "Sign in"} {
 		if !strings.Contains(loginBody, needle) {
@@ -584,6 +588,7 @@ func TestLoginPageAndSessions(t *testing.T) {
 	postWith := func(path string, c *http.Cookie, body string) (int, string) {
 		req, _ := http.NewRequest(http.MethodPost, ts.URL+path, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", ts.URL)
 		if c != nil {
 			req.AddCookie(c)
 		}
@@ -676,6 +681,7 @@ func TestLoginPageAndSessions(t *testing.T) {
 	// Sign out destroys the session and clears the cookie — even when the
 	// browser still sends cached Basic credentials with the request.
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/logout", nil)
+	req.Header.Set("Origin", ts.URL)
 	req.AddCookie(session)
 	req.SetBasicAuth("admin", "bootstrap-secret-1")
 	resp, err = client.Do(req)
@@ -791,8 +797,18 @@ func TestCryptoRoundTrip(t *testing.T) {
 		t.Fatal("verify accepted a wrong password")
 	}
 
-	if last4("abcdefgh") != "efgh" || last4("ab") != "" {
+	if last4("abcdefghijkl") != "ijkl" || last4("short") != "" {
 		t.Fatal("last4")
+	}
+	encAAD, err := encryptSecretFor(key, "sk-context-secret", "record-1")
+	if err != nil || !strings.HasPrefix(encAAD, "enc:v2:") {
+		t.Fatalf("aad encrypt = %q, %v", encAAD, err)
+	}
+	if got, err := decryptSecretFor(key, encAAD, "record-1"); err != nil || got != "sk-context-secret" {
+		t.Fatalf("aad decrypt = %q, %v", got, err)
+	}
+	if _, err := decryptSecretFor(key, encAAD, "record-2"); err == nil {
+		t.Fatal("aad ciphertext decrypted under wrong context")
 	}
 	if h1, h2 := hashKey("k"), hashKey("k"); h1 != h2 || len(h1) != 64 {
 		t.Fatal("hashKey")
@@ -846,7 +862,7 @@ func TestUpstreamKeysProbeAndModels(t *testing.T) {
 		added.TokenLimit != 1000 || added.RequestLimit != 50 {
 		t.Fatalf("added DTO = %+v", added)
 	}
-	if strings.Contains(body, "good-secret-1") || strings.Contains(body, "enc:v1:") {
+	if strings.Contains(body, "good-secret-1") || strings.Contains(body, "enc:v") {
 		t.Fatalf("secret leaked in response: %q", body)
 	}
 	if err := store.Flush(); err != nil {
@@ -856,7 +872,7 @@ func TestUpstreamKeysProbeAndModels(t *testing.T) {
 	if strings.Contains(string(raw), "good-secret-1") {
 		t.Fatal("plaintext secret found in data.json")
 	}
-	if len(sf.Upstream) == 0 || !strings.HasPrefix(sf.Upstream[0].SecretEnc, "enc:v1:") {
+	if len(sf.Upstream) == 0 || !strings.HasPrefix(sf.Upstream[0].SecretEnc, "enc:v2:") {
 		t.Fatal("encrypted secret missing from data.json")
 	}
 	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o600 {
@@ -1274,7 +1290,7 @@ func TestPersistenceAndLegacyMigration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("legacy load: %v", err)
 	}
-	if ls.data.Upstream[0].SecretLegacy != "" || !strings.HasPrefix(ls.data.Upstream[0].SecretEnc, "enc:v1:") ||
+	if ls.data.Upstream[0].SecretLegacy != "" || !strings.HasPrefix(ls.data.Upstream[0].SecretEnc, "enc:v2:") ||
 		ls.data.Upstream[0].Label != "openrouter" || ls.data.Upstream[0].Status != "unknown" {
 		t.Fatalf("legacy migration = %+v", ls.data.Upstream[0])
 	}
@@ -2222,7 +2238,7 @@ func TestMCP(t *testing.T) {
 	sf, rawData := decodeDataFile(t, store.path)
 	foundEnc := false
 	for _, uk := range sf.Upstream {
-		if strings.HasPrefix(uk.SecretEnc, "enc:v1:") {
+		if strings.HasPrefix(uk.SecretEnc, "enc:v") {
 			foundEnc = true
 		}
 	}
@@ -2517,6 +2533,7 @@ func TestPlaygroundChatSession(t *testing.T) {
 	postChat := func(c *http.Cookie, body string) (int, http.Header, string) {
 		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/playground/chat", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", ts.URL)
 		if c != nil {
 			req.AddCookie(c)
 		}
@@ -2695,7 +2712,7 @@ func TestSessionsPersistAcrossRestart(t *testing.T) {
 	if code, body := getMe(ts3, view); code != 200 || !strings.Contains(body, `"role":"admin"`) {
 		t.Fatalf("role change reflected = %d %q", code, body)
 	}
-	if code, _, _ := doReq(t, http.MethodPost, ts3.URL+"/api/router-keys", `{}`, map[string]string{"Cookie": view.Name + "=" + view.Value}, "", ""); code != 201 {
+	if code, _, _ := doReq(t, http.MethodPost, ts3.URL+"/api/router-keys", `{}`, map[string]string{"Cookie": view.Name + "=" + view.Value, "Origin": ts3.URL}, "", ""); code != 201 {
 		t.Fatalf("promoted operator write with persisted session = %d, want 201", code)
 	}
 
@@ -2718,6 +2735,7 @@ func TestSessionsPersistAcrossRestart(t *testing.T) {
 		t.Fatalf("relogin after password reset = %d", code)
 	}
 	req, _ = http.NewRequest(http.MethodPost, ts4.URL+"/logout", nil)
+	req.Header.Set("Origin", ts4.URL)
 	req.AddCookie(v2)
 	resp, err = client.Do(req)
 	if err != nil {
@@ -5450,7 +5468,7 @@ func TestConfigBackupExportImport(t *testing.T) {
 	sf, raw := decodeDataFile(t, dstPath)
 	foundEnc := false
 	for _, uk := range sf.Upstream {
-		if strings.HasPrefix(uk.SecretEnc, "enc:v1:") {
+		if strings.HasPrefix(uk.SecretEnc, "enc:v") {
 			foundEnc = true
 		}
 	}
@@ -5471,7 +5489,7 @@ func TestOpenV1FailsClosedByDefault(t *testing.T) {
 	addKey(t, srv, store, "good1", "good-secret-1", fake.URL)
 	body := `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`
 	code, _, resp := doReq(t, http.MethodPost, ts.URL+"/v1/chat/completions", body, nil, "", "")
-	if code != 401 || !strings.Contains(resp, "no router keys configured") {
+	if code != 401 || !strings.Contains(resp, "missing API key") {
 		t.Fatalf("zero-router-key /v1 = %d %q, want 401 fail-closed", code, resp)
 	}
 	_, full, err := store.AddRouter("rt", 0, 0, 0)
@@ -5550,8 +5568,28 @@ func TestSecurityOriginCSRFHeadersAndHost(t *testing.T) {
 	if code, _, _ := doReq(t, http.MethodPost, ts.URL+"/api/stats/reset", `{}`, map[string]string{"Origin": ts.URL}, "admin", "pw-security"); code != 200 {
 		t.Fatalf("same-origin API post = %d, want 200", code)
 	}
-	if code, _, _ := doReq(t, http.MethodPost, ts.URL+"/api/stats/reset", `{}`, map[string]string{"Origin": "null", "Sec-Fetch-Site": "same-origin"}, "admin", "pw-security"); code != 200 {
-		t.Fatalf("same-origin POST with null Origin = %d, want 200", code)
+	if code, _, _ := doReq(t, http.MethodPost, ts.URL+"/api/stats/reset", `{}`, map[string]string{"Origin": "null", "Sec-Fetch-Site": "same-origin"}, "admin", "pw-security"); code != 403 {
+		t.Fatalf("same-origin POST with null Origin = %d, want 403", code)
+	}
+	for _, badOrigin := range []string{"http://evil.test", "null", "http://" + strings.TrimPrefix(ts.URL, "http://") + "/path", "http://user@" + strings.TrimPrefix(ts.URL, "http://"), "ftp://" + strings.TrimPrefix(ts.URL, "http://")} {
+		if code, _, _ := doReq(t, http.MethodPost, ts.URL+"/api/stats/reset", `{}`, map[string]string{"Origin": badOrigin, "Sec-Fetch-Site": "same-origin"}, "admin", "pw-security"); code != 403 {
+			t.Fatalf("bad Origin %q = %d, want 403", badOrigin, code)
+		}
+	}
+	if code, _, _ := doReq(t, http.MethodPost, ts.URL+"/api/stats/reset", `{}`, map[string]string{"Sec-Fetch-Site": "none"}, "admin", "pw-security"); code != 403 {
+		t.Fatalf("Sec-Fetch-Site none POST = %d, want 403", code)
+	}
+	dupReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/stats/reset", strings.NewReader(`{}`))
+	dupReq.Header.Set("Content-Type", "application/json")
+	dupReq.Header.Add("Origin", ts.URL)
+	dupReq.Header.Add("Origin", ts.URL)
+	respDup, err := http.DefaultClient.Do(dupReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respDup.Body.Close()
+	if respDup.StatusCode != 400 {
+		t.Fatalf("duplicate Origin = %d, want 400", respDup.StatusCode)
 	}
 	// Cross-site form login CSRF is rejected.
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/login", strings.NewReader("username=admin&password=pw-security"))
@@ -5980,5 +6018,181 @@ func TestSessionCapAndEviction(t *testing.T) {
 	store.mu.RUnlock()
 	if n != maxSessions {
 		t.Fatalf("session count = %d, want %d", n, maxSessions)
+	}
+}
+
+func TestAuthThrottleLimitsAndV1RateLimit(t *testing.T) {
+	_, _, ts := newApp(t, "pw-rate")
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	for i := 0; i < 8; i++ {
+		resp, err := client.PostForm(ts.URL+"/login", url.Values{"username": {"admin"}, "password": {"wrong"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 401 {
+			t.Fatalf("wrong login %d = %d", i+1, resp.StatusCode)
+		}
+	}
+	resp, err := client.PostForm(ts.URL+"/login", url.Values{"username": {"admin"}, "password": {"pw-rate"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 429 || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("rate-limited login = %d Retry-After=%q", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+	// Oversized form and invalid control characters are rejected cheaply.
+	big := "username=admin&password=" + strings.Repeat("x", maxLoginForm)
+	resp, err = client.Post(ts.URL+"/login", "application/x-www-form-urlencoded", strings.NewReader(big))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 413 {
+		t.Fatalf("oversized login form = %d, want 413", resp.StatusCode)
+	}
+	_, _, tsCtrl := newApp(t, "pw-ctrl")
+	resp, err = client.Post(tsCtrl.URL+"/login", "application/x-www-form-urlencoded", strings.NewReader("username=admin%0a&password=x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Fatalf("control-char login = %d, want 401", resp.StatusCode)
+	}
+
+	// Basic auth uses the same throttling response (429 + Retry-After).
+	_, _, tsBasic := newApp(t, "pw-basic")
+	for i := 0; i < 8; i++ {
+		if code, _, _ := doReq(t, http.MethodGet, tsBasic.URL+"/api/me", "", nil, "admin", "wrong"); code != 401 {
+			t.Fatalf("wrong basic %d = %d", i+1, code)
+		}
+	}
+	code, hdr, body := doReq(t, http.MethodGet, tsBasic.URL+"/api/me", "", nil, "admin", "pw-basic")
+	if code != 429 || hdr.Get("Retry-After") == "" || !strings.Contains(body, "rate_limit_exceeded") {
+		t.Fatalf("throttled basic = %d %q Retry-After=%q", code, body, hdr.Get("Retry-After"))
+	}
+
+	// Invalid /v1 router-key attempts get a per-IP rate limit.
+	store, _, _ := tempStore(t)
+	srv := NewServer(Config{Host: "127.0.0.1", Port: "8471", AdminPassword: "pw-v1", ProbeTimeout: time.Second, UpstreamTimeout: time.Second}, store)
+	if _, _, err := store.AddRouter("rt", 0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	tsV1 := httptest.NewServer(http.HandlerFunc(srv.route))
+	defer tsV1.Close()
+	for i := 0; i < authV1IPLimit; i++ {
+		code, hdr, _ := doReq(t, http.MethodGet, tsV1.URL+"/v1/models", "", map[string]string{"Authorization": "Bearer invalid"}, "", "")
+		if code != 401 || hdr.Get("Retry-After") != "" {
+			t.Fatalf("invalid v1 attempt %d = %d Retry-After=%q", i+1, code, hdr.Get("Retry-After"))
+		}
+	}
+	code, hdr, body = doReq(t, http.MethodGet, tsV1.URL+"/v1/models", "", map[string]string{"Authorization": "Bearer invalid"}, "", "")
+	if code != 429 || hdr.Get("Retry-After") == "" || !strings.Contains(body, "rate_limit_exceeded") {
+		t.Fatalf("throttled /v1 = %d %q Retry-After=%q", code, body, hdr.Get("Retry-After"))
+	}
+}
+
+func TestPassphraseMasterKeySaltMigration(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MODELROUTER_MASTER_KEY", "legacy-passphrase")
+	path := filepath.Join(dir, "data.json")
+	legacy := sha256.Sum256([]byte("legacy-passphrase"))
+	store, err := LoadStore(path, legacy[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddUpstream("migrated", "openrouter", "secret-migrated-key", "https://example.test/v1", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	key, legacyKey, err := loadMasterKeyWithLegacy(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(key) == string(legacyKey) {
+		t.Fatal("passphrase master key still uses unsalted SHA-256")
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "master.salt")); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("master.salt = %v, %v", fi, err)
+	}
+	if _, err := LoadStore(path, key); err == nil {
+		t.Fatal("new key unexpectedly decrypted pre-migration store")
+	}
+	old, err := LoadStore(path, legacyKey)
+	if err != nil {
+		t.Fatalf("legacy fallback load: %v", err)
+	}
+	if err := old.MigrateMasterKey(key); err != nil {
+		t.Fatalf("MigrateMasterKey: %v", err)
+	}
+	if err := old.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := LoadStore(path, key)
+	if err != nil {
+		t.Fatalf("load with salted key: %v", err)
+	}
+	snap, ok := reloaded.upstreamByID(store.UpstreamList()[0].ID)
+	if !ok || snap.Secret != "secret-migrated-key" {
+		t.Fatalf("migrated secret = %q, %v", snap.Secret, ok)
+	}
+}
+
+func TestLegacyAccountRehashedOnLogin(t *testing.T) {
+	store, _, _ := tempStore(t)
+	acct, err := store.AddAccount("legacyuser", "legacy-pass-1", "operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	salt := []byte("0123456789abcdef")
+	store.mu.Lock()
+	for _, a := range store.data.Accounts {
+		if a.ID == acct.ID {
+			a.Salt = hex.EncodeToString(salt)
+			a.PassHash = hashPassword("legacy-pass-1", salt, passwordIterations)
+			a.Iterations = passwordIterations
+			a.KDF = ""
+		}
+	}
+	store.mu.Unlock()
+	srv := NewServer(Config{Host: "127.0.0.1", Port: "8471", AdminPassword: "pw-admin", ProbeTimeout: time.Second, UpstreamTimeout: time.Second}, store)
+	ts := httptest.NewServer(http.HandlerFunc(srv.route))
+	defer ts.Close()
+	if code, _, _ := doReq(t, http.MethodGet, ts.URL+"/api/me", "", nil, "legacyuser", "legacy-pass-1"); code != 200 {
+		t.Fatalf("legacy login = %d", code)
+	}
+	a, ok := store.AccountByUsername("legacyuser")
+	if !ok || a.KDF != accountKDFPBKDF2 || a.Iterations != pbkdf2Iterations || !verifyAccountPassword(a, "legacy-pass-1") {
+		t.Fatalf("legacy account not rehashed: %+v", a)
+	}
+}
+
+func TestRouteErrorShapesAndStaticMethods(t *testing.T) {
+	_, _, ts := setup(t)
+	code, _, body := doReq(t, http.MethodPost, ts.URL+"/v1/messages", `{}`, map[string]string{"Content-Type": "text/plain"}, "", "")
+	if code != 415 || !strings.Contains(body, `"type":"error"`) || !strings.Contains(body, `"type":"invalid_request_error"`) {
+		t.Fatalf("anthropic route error = %d %q", code, body)
+	}
+	code, _, body = doReq(t, http.MethodPost, ts.URL+"/v1/systemone", `{}`, map[string]string{"Content-Type": "text/plain"}, "", "")
+	if code != 415 || !strings.Contains(body, `"code":415`) {
+		t.Fatalf("systemone route error = %d %q", code, body)
+	}
+	if code, _, _ := doReq(t, http.MethodPost, ts.URL+"/favicon.svg", "", nil, "", ""); code != 405 {
+		t.Fatalf("POST favicon = %d, want 405", code)
+	}
+	if code, _, _ := doReq(t, http.MethodPost, ts.URL+"/healthz", "", nil, "", ""); code != 405 {
+		t.Fatalf("POST healthz = %d, want 405", code)
+	}
+	logoutClient := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	respLogout, err := logoutClient.Post(ts.URL+"/logout", "application/x-www-form-urlencoded", strings.NewReader(""))
+	if err == nil {
+		respLogout.Body.Close()
+	}
+	if err != nil || respLogout.StatusCode != 303 {
+		t.Fatalf("anonymous logout = %v, %v", respLogout, err)
 	}
 }

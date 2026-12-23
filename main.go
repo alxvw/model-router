@@ -4,8 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/subtle"
 	_ "embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -27,6 +30,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 //go:embed ui.html
@@ -43,6 +48,41 @@ var licenseFile []byte
 
 //go:embed THIRD_PARTY_NOTICES.md
 var thirdPartyNotices []byte
+
+var htmlCSP = buildHTMLCSP(uiHTML, loginHTML)
+
+func buildHTMLCSP(pages ...[]byte) string {
+	var scripts, styles []string
+	for _, page := range pages {
+		for _, tag := range []string{"script", "style"} {
+			open := []byte("<" + tag + ">")
+			closeTag := []byte("</" + tag + ">")
+			rest := page
+			for {
+				i := bytes.Index(rest, open)
+				if i < 0 {
+					break
+				}
+				rest = rest[i+len(open):]
+				j := bytes.Index(rest, closeTag)
+				if j < 0 {
+					break
+				}
+				sum := sha256.Sum256(rest[:j])
+				h := "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+				if tag == "script" {
+					scripts = append(scripts, h)
+				} else {
+					styles = append(styles, h)
+				}
+				rest = rest[j+len(closeTag):]
+			}
+		}
+	}
+	return "default-src 'self'; script-src 'self' " + strings.Join(scripts, " ") +
+		"; style-src 'self' " + strings.Join(styles, " ") +
+		"; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"
+}
 
 type Config struct {
 	Host                   string
@@ -209,12 +249,24 @@ type Server struct {
 	bench     benchStatus // current/last local speed benchmark job
 	authMu    sync.Mutex
 	authFails map[string]*authFailure
-	authSem   chan struct{} // bounds concurrent expensive password checks
+	v1Fails   map[string]*authFailure // per-IP invalid /v1 router-key attempts
+	authSem   chan struct{}           // bounds concurrent expensive password checks
+	reqSem    chan struct{}           // bounds total in-flight HTTP handlers
 }
+
+const (
+	authWindow     = 5 * time.Minute
+	authBlockCap   = 15 * time.Minute
+	authIPLimit    = 40
+	authUserLimit  = 8
+	authV1IPLimit  = 20
+	maxLoginForm   = 8 << 10
+	maxLoginFields = 8
+)
 
 type authFailure struct {
 	failures     int
-	lastFailure  time.Time
+	windowStart  time.Time
 	blockedUntil time.Time
 }
 
@@ -308,7 +360,9 @@ func NewServer(cfg Config, store *Store) *Server {
 		verifying: map[string]bool{},
 		verifyGen: map[string]uint64{},
 		authFails: map[string]*authFailure{},
+		v1Fails:   map[string]*authFailure{},
 		authSem:   make(chan struct{}, 4),
+		reqSem:    make(chan struct{}, 256),
 	}
 }
 
@@ -347,14 +401,21 @@ func verifyDummyPassword(pass string) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(dummyAuthHash)) == 1
 }
 
+func (s *Server) bootstrapFingerprint(password string) string {
+	mac := hmac.New(sha256.New, s.store.masterKey)
+	_, _ = mac.Write([]byte("bootstrap-password:"))
+	_, _ = mac.Write([]byte(password))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 // checkCredentials validates a username/password pair and returns the
 // principal, or a user-facing error message. Bootstrap admin: any username
 // with the ADMIN_PASSWORD (legacy behavior); stored accounts use their hash.
 func (s *Server) checkCredentials(user, pass string) (*principal, string) {
 	fail := "Incorrect username or password."
 	if s.cfg.AdminPassword != "" {
-		want := hashKey("bootstrap-password:" + s.cfg.AdminPassword)
-		got := hashKey("bootstrap-password:" + pass)
+		want := s.bootstrapFingerprint(s.cfg.AdminPassword)
+		got := s.bootstrapFingerprint(pass)
 		if subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1 {
 			if user == "" {
 				user = "admin"
@@ -364,6 +425,9 @@ func (s *Server) checkCredentials(user, pass string) (*principal, string) {
 	}
 	if acct, found := s.store.AccountByUsername(user); found && acct.Enabled {
 		if verifyAccountPassword(acct, pass) {
+			if acct.KDF != accountKDFPBKDF2 || acct.Iterations < pbkdf2Iterations {
+				s.store.UpgradeAccountPassword(acct.ID, pass)
+			}
 			return &principal{ID: acct.ID, Username: acct.Username, Role: acct.Role}, ""
 		}
 		return nil, fail
@@ -381,34 +445,109 @@ func (s *Server) authRemoteIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-func (s *Server) authAllowed(r *http.Request, user string) bool {
+func (f *authFailure) blocked(now time.Time) (bool, time.Duration) {
+	if f == nil {
+		return false, 0
+	}
+	if now.Before(f.blockedUntil) {
+		return true, time.Until(f.blockedUntil)
+	}
+	if !f.blockedUntil.IsZero() {
+		f.blockedUntil = time.Time{}
+		f.failures = 0
+		f.windowStart = time.Time{}
+	}
+	if !f.windowStart.IsZero() && now.Sub(f.windowStart) > authWindow {
+		f.failures = 0
+		f.windowStart = time.Time{}
+	}
+	return false, 0
+}
+
+func (f *authFailure) record(now time.Time, limit int) {
+	if f.windowStart.IsZero() || now.Sub(f.windowStart) > authWindow {
+		f.windowStart = now
+		f.failures = 0
+	}
+	f.failures++
+	if f.failures < limit {
+		return
+	}
+	exp := f.failures - limit
+	if exp > 5 {
+		exp = 5
+	}
+	until := now.Add(30 * time.Second * time.Duration(1<<exp))
+	if d := until.Sub(now); d > authBlockCap {
+		until = now.Add(authBlockCap)
+	}
+	if until.After(f.blockedUntil) {
+		f.blockedUntil = until
+	}
+}
+
+func setRetryAfter(w http.ResponseWriter, wait time.Duration) {
+	sec := int64(math.Ceil(wait.Seconds()))
+	if sec < 1 {
+		sec = 1
+	}
+	w.Header().Set("Retry-After", strconv.FormatInt(sec, 10))
+}
+
+func closeAfterResponse(w http.ResponseWriter) {
+	w.Header().Set("Connection", "close")
+}
+
+// authUserKey maps bootstrap attempts without a stored account to one fixed
+// bucket so rotating arbitrary usernames cannot bypass per-user throttling.
+func (s *Server) authUserKey(user string) string {
+	u := strings.ToLower(strings.TrimSpace(user))
+	if s.cfg.AdminPassword != "" {
+		if acct, found := s.store.AccountByUsername(u); !found || !acct.Enabled {
+			return "admin"
+		}
+	}
+	return u
+}
+
+func (s *Server) authAllowed(r *http.Request, user string) (bool, time.Duration) {
 	now := time.Now()
 	ip := s.authRemoteIP(r)
-	keys := []string{ip, ip + "|" + strings.ToLower(user)}
+	keys := []string{ip}
+	if user != "" {
+		keys = append(keys, ip+"|"+s.authUserKey(user))
+	}
 	s.authMu.Lock()
 	defer s.authMu.Unlock()
 	if len(s.authFails) > 2048 {
 		for k, f := range s.authFails {
-			if now.After(f.blockedUntil) && !f.lastFailure.IsZero() && now.Sub(f.lastFailure) > 30*time.Minute {
+			blocked, _ := f.blocked(now)
+			if !blocked && f.failures == 0 {
 				delete(s.authFails, k)
 			}
 		}
 	}
+	var wait time.Duration
 	for _, key := range keys {
-		if f := s.authFails[key]; f != nil && now.Before(f.blockedUntil) {
-			return false
+		if f := s.authFails[key]; f != nil {
+			if blocked, d := f.blocked(now); blocked && d > wait {
+				wait = d
+			}
 		}
 	}
-	return true
+	if wait > 0 {
+		return false, wait
+	}
+	return true, 0
 }
 
 func (s *Server) noteAuthFailure(r *http.Request, user string) {
 	now := time.Now()
 	ip := s.authRemoteIP(r)
 	keys := []struct {
-		key       string
-		threshold int
-	}{{ip, 40}, {ip + "|" + strings.ToLower(user), 8}}
+		key   string
+		limit int
+	}{{ip, authIPLimit}, {ip + "|" + s.authUserKey(user), authUserLimit}}
 	s.authMu.Lock()
 	defer s.authMu.Unlock()
 	for _, item := range keys {
@@ -417,35 +556,78 @@ func (s *Server) noteAuthFailure(r *http.Request, user string) {
 			f = &authFailure{}
 			s.authFails[item.key] = f
 		}
-		f.failures++
-		f.lastFailure = now
-		if f.failures >= item.threshold {
-			exp := f.failures - item.threshold
-			if exp > 5 {
-				exp = 5
-			}
-			f.blockedUntil = now.Add(30 * time.Second * time.Duration(1<<exp))
-		}
+		f.record(now, item.limit)
 	}
 }
 
 func (s *Server) clearAuthFailures(r *http.Request, user string) {
 	ip := s.authRemoteIP(r)
 	s.authMu.Lock()
-	delete(s.authFails, ip+"|"+strings.ToLower(user))
+	delete(s.authFails, ip)
+	delete(s.authFails, ip+"|"+s.authUserKey(user))
 	s.authMu.Unlock()
 }
 
-func (s *Server) acquireAuthSlot() bool {
+func (s *Server) authSlot(ctx context.Context) bool {
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
 	select {
 	case s.authSem <- struct{}{}:
 		return true
-	default:
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
 		return false
 	}
 }
 
 func (s *Server) releaseAuthSlot() { <-s.authSem }
+
+func (s *Server) v1AuthAllowed(r *http.Request) (bool, time.Duration) {
+	now := time.Now()
+	ip := s.authRemoteIP(r)
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	f := s.v1Fails[ip]
+	if f == nil {
+		return true, 0
+	}
+	if blocked, wait := f.blocked(now); blocked {
+		return false, wait
+	}
+	if f.failures == 0 && f.blockedUntil.IsZero() {
+		delete(s.v1Fails, ip)
+	}
+	return true, 0
+}
+
+func (s *Server) noteV1AuthFailure(r *http.Request) {
+	now := time.Now()
+	ip := s.authRemoteIP(r)
+	s.authMu.Lock()
+	defer s.authMu.Unlock()
+	if len(s.v1Fails) > 2048 {
+		for k, f := range s.v1Fails {
+			blocked, _ := f.blocked(now)
+			if !blocked && f.failures == 0 {
+				delete(s.v1Fails, k)
+			}
+		}
+	}
+	f := s.v1Fails[ip]
+	if f == nil {
+		f = &authFailure{}
+		s.v1Fails[ip] = f
+	}
+	f.record(now, authV1IPLimit)
+}
+
+func (s *Server) clearV1AuthFailures(r *http.Request) {
+	ip := s.authRemoteIP(r)
+	s.authMu.Lock()
+	delete(s.v1Fails, ip)
+	s.authMu.Unlock()
+}
 
 // Sessions are persisted in data.json as SHA-256 hashes of the cookie token,
 // so signing in survives restarts until the 7-day expiry or sign-out.
@@ -469,7 +651,7 @@ func (s *Server) sessionPrincipal(r *http.Request) *principal {
 	}
 	if sess.Bootstrap {
 		if s.cfg.AdminPassword == "" || sess.BootstrapHash == "" ||
-			subtle.ConstantTimeCompare([]byte(sess.BootstrapHash), []byte(hashKey("bootstrap-password:"+s.cfg.AdminPassword))) != 1 {
+			subtle.ConstantTimeCompare([]byte(sess.BootstrapHash), []byte(s.bootstrapFingerprint(s.cfg.AdminPassword))) != 1 {
 			s.store.DeleteSessionByHash(sess.TokenHash)
 			return nil
 		}
@@ -485,12 +667,12 @@ func (s *Server) sessionPrincipal(r *http.Request) *principal {
 	return &principal{ID: acct.ID, Username: acct.Username, Role: acct.Role}
 }
 
-func (s *Server) destroySession(r *http.Request) {
+func (s *Server) destroySession(r *http.Request) bool {
 	c, err := r.Cookie(sessionCookie)
 	if err != nil || c.Value == "" {
-		return
+		return false
 	}
-	s.store.DeleteSessionByHash(hashKey(c.Value))
+	return s.store.DeleteSessionByHash(hashKey(c.Value))
 }
 
 // uiPrincipal is for browser HTML routes (/ and /login). It trusts only the
@@ -505,35 +687,108 @@ func (s *Server) uiPrincipal(r *http.Request) *principal {
 }
 
 // principalFromRequest resolves the UI user from HTTP Basic (API/MCP clients)
-// or the session cookie (browser). nil means unauthenticated.
-func (s *Server) principalFromRequest(r *http.Request) *principal {
+// or the session cookie (browser). nil means unauthenticated; handled reports
+// that a throttle/busy response was already written.
+func (s *Server) principalFromRequest(w http.ResponseWriter, r *http.Request) (*principal, bool) {
 	// Explicit test/embedder-only no-password mode; loadConfig never sets it.
 	if s.cfg.OpenAdmin && s.cfg.AdminPassword == "" {
-		return &principal{Username: "admin", Role: "admin", Bootstrap: true}
+		return &principal{Username: "admin", Role: "admin", Bootstrap: true}, false
 	}
 	if p := s.sessionPrincipal(r); p != nil {
-		return p // session wins over cached HTTP Basic credentials
+		return p, false // session wins over cached HTTP Basic credentials
 	}
 	if user, pass, ok := r.BasicAuth(); ok && pass != "" {
-		if len(user) > 128 || len(pass) > 1024 {
-			return nil
+		if len(user) > 128 || len(pass) > 1024 || !utf8.ValidString(user) || !utf8.ValidString(pass) || strings.ContainsAny(user, " \t\r\n") {
+			return nil, false
 		}
-		if !s.authAllowed(r, user) || !s.acquireAuthSlot() {
-			return nil
+		if allowed, wait := s.authAllowed(r, user); !allowed {
+			setRetryAfter(w, wait)
+			closeAfterResponse(w)
+			writeErr(w, 429, "too many failed authentication attempts", "rate_limit_exceeded")
+			return nil, true
+		}
+		if !s.authSlot(r.Context()) {
+			if r.Context().Err() == nil {
+				setRetryAfter(w, time.Second)
+				closeAfterResponse(w)
+				writeErr(w, 503, "authentication service busy; try again", "overloaded")
+			}
+			return nil, true
 		}
 		p, fail := s.checkCredentials(user, pass)
 		s.releaseAuthSlot()
 		if fail == "" {
 			s.clearAuthFailures(r, user)
-			return p
+			return p, false
 		}
 		s.noteAuthFailure(r, user)
-		return nil
+		return nil, false
 	}
-	return nil
+	return nil, false
 }
 
 // ---------- HTTP helpers ----------
+
+const responseWriteTimeout = 30 * time.Second
+
+func setResponseWriteDeadline(w http.ResponseWriter, timeout time.Duration) {
+	if w == nil {
+		return
+	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout))
+}
+
+// idleReadCloser closes an upstream body if no bytes arrive within timeout,
+// bounding stalled streams without imposing a total duration on long output.
+type idleReadCloser struct {
+	rc      io.ReadCloser
+	timeout time.Duration
+	mu      sync.Mutex
+	closed  bool
+	timer   *time.Timer
+}
+
+func newIdleReadCloser(rc io.ReadCloser, timeout time.Duration) *idleReadCloser {
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	b := &idleReadCloser{rc: rc, timeout: timeout}
+	b.timer = time.AfterFunc(timeout, func() {
+		b.mu.Lock()
+		if b.closed {
+			b.mu.Unlock()
+			return
+		}
+		b.closed = true
+		b.mu.Unlock()
+		_ = rc.Close()
+	})
+	return b
+}
+
+func (b *idleReadCloser) Read(p []byte) (int, error) {
+	n, err := b.rc.Read(p)
+	if n > 0 {
+		b.mu.Lock()
+		if !b.closed {
+			b.timer.Reset(b.timeout)
+		}
+		b.mu.Unlock()
+	}
+	return n, err
+}
+
+func (b *idleReadCloser) Close() error {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil
+	}
+	b.closed = true
+	b.timer.Stop()
+	b.mu.Unlock()
+	return b.rc.Close()
+}
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	b, err := json.Marshal(v)
@@ -545,6 +800,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	setResponseWriteDeadline(w, responseWriteTimeout)
 	w.WriteHeader(status)
 	_, _ = w.Write(b)
 }
@@ -563,6 +819,7 @@ func writeRawJSON(w http.ResponseWriter, status int, b []byte) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	setResponseWriteDeadline(w, responseWriteTimeout)
 	w.WriteHeader(status)
 	_, _ = w.Write(b)
 }
@@ -576,7 +833,7 @@ func writeErr(w http.ResponseWriter, status int, msg, code string) {
 
 func anthropicErrType(status int) string {
 	switch status {
-	case 400, 422:
+	case 400, 415, 422:
 		return "invalid_request_error"
 	case 401:
 		return "authentication_error"
@@ -649,20 +906,24 @@ func bearerToken(r *http.Request) string {
 // exists the API is open (local mode) and nil is returned. Failures use the
 // error shape of the calling API format.
 func (s *Server) authenticateFmt(w http.ResponseWriter, r *http.Request, f errFormat) (*RouterKey, bool) {
-	if s.store.routerCount() == 0 {
-		if s.cfg.AllowOpenV1 {
-			return nil, true
-		}
-		writeFmtErr(w, f, 401, "no router keys configured: create one in the web UI and send Authorization: Bearer <key> (or x-api-key)", "invalid_api_key")
-		return nil, false
+	if s.store.routerCount() == 0 && s.cfg.AllowOpenV1 {
+		return nil, true
 	}
 	tok := bearerToken(r)
 	if tok == "" {
 		writeFmtErr(w, f, 401, "missing API key: create a router key in the web UI and send Authorization: Bearer <key> (or x-api-key)", "invalid_api_key")
 		return nil, false
 	}
+	if allowed, wait := s.v1AuthAllowed(r); !allowed {
+		setRetryAfter(w, wait)
+		writeFmtErr(w, f, 429, "too many invalid API key attempts", "rate_limit_exceeded")
+		return nil, false
+	}
 	rk, msg := s.store.ReserveRouter(hashKey(tok), time.Now().Unix())
 	if rk == nil {
+		if msg == "invalid API key" {
+			s.noteV1AuthFailure(r)
+		}
 		switch msg {
 		case "router key disabled":
 			writeFmtErr(w, f, 403, msg, "invalid_api_key")
@@ -673,6 +934,7 @@ func (s *Server) authenticateFmt(w http.ResponseWriter, r *http.Request, f errFo
 		}
 		return nil, false
 	}
+	s.clearV1AuthFailures(r)
 	return rk, true
 }
 
@@ -693,15 +955,11 @@ func readBody(r *http.Request, max int64) ([]byte, error) {
 }
 
 func decodeBody(r *http.Request, v any) error {
-	defer r.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(r.Body, (1<<20)+1))
-	if err := dec.Decode(v); err != nil {
+	b, err := readBody(r, 1<<20)
+	if err != nil {
 		return err
 	}
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return errors.New("trailing JSON data")
-	}
-	return nil
+	return json.Unmarshal(b, v)
 }
 
 func validBaseURL(raw string) bool {
@@ -1981,10 +2239,16 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, p *principal)
 			Password string `json:"password"`
 			Data     string `json:"data"`
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 32<<20)
-		err := json.NewDecoder(r.Body).Decode(&in)
-		_ = r.Body.Close()
+		body, err := readBody(r, 32<<20)
 		if err != nil {
+			if errors.Is(err, errBodyTooLarge) {
+				writeErr(w, 413, "backup file too large (max 32 MB)", "request_too_large")
+			} else {
+				writeErr(w, 400, "bad JSON or backup too large", "invalid_request")
+			}
+			return
+		}
+		if err := json.Unmarshal(body, &in); err != nil {
 			writeErr(w, 400, "bad JSON or backup too large", "invalid_request")
 			return
 		}
@@ -2175,7 +2439,8 @@ func writeHTML(w http.ResponseWriter, status int, page []byte) {
 	w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
-	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'")
+	w.Header().Set("Content-Security-Policy", htmlCSP)
+	setResponseWriteDeadline(w, responseWriteTimeout)
 	w.WriteHeader(status)
 	_, _ = w.Write(page)
 }
@@ -2198,6 +2463,60 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, val st
 	})
 }
 
+func cleanLoginUsername(raw string) (string, bool) {
+	user := strings.TrimSpace(raw)
+	if user == "" || len(user) > 128 || !utf8.ValidString(user) || strings.ContainsAny(user, " \t\r\n") {
+		return "", false
+	}
+	for _, r := range user {
+		if unicode.IsControl(r) {
+			return "", false
+		}
+	}
+	return user, true
+}
+
+// parseLoginForm extracts only username/password from a bounded urlencoded
+// form, ignoring other fields and rejecting excessive field counts.
+func parseLoginForm(body []byte) (user, pass string, ok bool) {
+	if !utf8.Valid(body) {
+		return "", "", false
+	}
+	parts := strings.Split(string(body), "&")
+	if len(parts) > maxLoginFields {
+		return "", "", false
+	}
+	var sawUser, sawPass bool
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		k, v, has := strings.Cut(part, "=")
+		if !has {
+			v = ""
+		}
+		key, err := url.QueryUnescape(k)
+		if err != nil {
+			return "", "", false
+		}
+		val, err := url.QueryUnescape(v)
+		if err != nil {
+			return "", "", false
+		}
+		switch key {
+		case "username":
+			if !sawUser {
+				user, sawUser = val, true
+			}
+		case "password":
+			if !sawPass {
+				pass, sawPass = val, true
+			}
+		}
+	}
+	return user, pass, true
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -2207,19 +2526,47 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		writeHTML(w, 200, renderLoginPage("", ""))
 	case http.MethodPost:
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		if err := r.ParseForm(); err != nil {
-			writeHTML(w, 400, renderLoginPage("Could not read the form. Try again.", ""))
+		if r.ContentLength > maxLoginForm {
+			closeAfterResponse(w)
+			writeHTML(w, 413, renderLoginPage("Login form is too large.", ""))
 			return
 		}
-		user := strings.TrimSpace(r.PostFormValue("username"))
-		pass := r.PostFormValue("password")
-		if user == "" || pass == "" || len(user) > 128 || len(pass) > 1024 || strings.ContainsAny(user, " \t\r\n") {
+		if allowed, wait := s.authAllowed(r, ""); !allowed {
+			setRetryAfter(w, wait)
+			closeAfterResponse(w)
+			writeHTML(w, 429, renderLoginPage("Too many failed attempts. Try again later.", ""))
+			return
+		}
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(5 * time.Second))
+		body, err := readBody(r, maxLoginForm)
+		_ = rc.SetReadDeadline(time.Time{})
+		if err != nil {
+			closeAfterResponse(w)
+			if errors.Is(err, errBodyTooLarge) {
+				writeHTML(w, 413, renderLoginPage("Login form is too large.", ""))
+			} else {
+				writeHTML(w, 400, renderLoginPage("Could not read the form. Try again.", ""))
+			}
+			return
+		}
+		rawUser, pass, ok := parseLoginForm(body)
+		user, okUser := cleanLoginUsername(rawUser)
+		if !ok || !okUser || pass == "" || len(pass) > 1024 || !utf8.ValidString(pass) {
 			writeHTML(w, 401, renderLoginPage("Enter your username and password.", user))
 			return
 		}
-		if !s.authAllowed(r, user) || !s.acquireAuthSlot() {
+		if allowed, wait := s.authAllowed(r, user); !allowed {
+			setRetryAfter(w, wait)
 			writeHTML(w, 429, renderLoginPage("Too many failed attempts. Try again later.", user))
+			return
+		}
+		if !s.authSlot(r.Context()) {
+			if r.Context().Err() != nil {
+				return
+			}
+			setRetryAfter(w, time.Second)
+			writeHTML(w, 503, renderLoginPage("Authentication is busy. Try again shortly.", user))
 			return
 		}
 		p, fail := s.checkCredentials(user, pass)
@@ -2253,11 +2600,12 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	s.destroySession(r)
-	if err := s.store.Flush(); err != nil {
-		log.Printf("flush logout session: %v", err)
-		writeHTML(w, 500, renderLoginPage("Could not sign out safely. Try again.", ""))
-		return
+	if s.destroySession(r) {
+		if err := s.store.Flush(); err != nil {
+			log.Printf("flush logout session: %v", err)
+			writeHTML(w, 500, renderLoginPage("Could not sign out safely. Try again.", ""))
+			return
+		}
 	}
 	s.setSessionCookie(w, r, "", -1)
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
@@ -2267,28 +2615,81 @@ func isUnsafeMethod(method string) bool {
 	return method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch || method == http.MethodDelete
 }
 
+func errorFormatForRequest(r *http.Request) errFormat {
+	path := r.URL.Path
+	if path == "/v1/systemone" {
+		return fmtSystemOne
+	}
+	if path == "/v1/messages" || strings.HasPrefix(path, "/v1/messages/") {
+		return fmtAnthropic
+	}
+	if strings.HasPrefix(path, "/v1/") && isAnthropicClient(r) {
+		return fmtAnthropic
+	}
+	return fmtOpenAI
+}
+
+func hasSessionCookie(r *http.Request) bool {
+	c, err := r.Cookie(sessionCookie)
+	return err == nil && c.Value != ""
+}
+
+func validOriginFor(raw string, r *http.Request) bool {
+	if raw == "" || raw == "null" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
+		return false
+	}
+	if !strings.EqualFold(u.Host, r.Host) {
+		return false
+	}
+	if r.TLS != nil && u.Scheme != "https" {
+		return false
+	}
+	return true
+}
+
+func validRefererFor(raw string, r *http.Request) bool {
+	if raw == "" || raw == "null" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return false
+	}
+	if !strings.EqualFold(u.Host, r.Host) {
+		return false
+	}
+	if r.TLS != nil && u.Scheme != "https" {
+		return false
+	}
+	return true
+}
+
 func sameOriginRequest(r *http.Request) bool {
-	if site := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); site != "" {
-		return site == "same-origin" || site == "none"
-	}
-	checkHost := func(raw string) bool {
-		if raw == "" {
-			return true
-		}
-		if raw == "null" {
-			return false
-		}
-		u, err := url.Parse(raw)
-		if err != nil || u.Host == "" {
-			return false
-		}
-		return strings.EqualFold(u.Host, r.Host)
-	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	site := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
 	if origin != "" {
-		return checkHost(origin)
+		if !validOriginFor(origin, r) {
+			return false
+		}
+		if site != "" && site != "same-origin" {
+			return false
+		}
+		return true
 	}
-	return checkHost(strings.TrimSpace(r.Header.Get("Referer")))
+	if site != "" {
+		return site == "same-origin"
+	}
+	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		return validRefererFor(ref, r)
+	}
+	// Non-browser clients (Basic/router-key) may omit Origin metadata; cookie
+	// authenticated browser mutations must carry a positive same-origin signal.
+	return !hasSessionCookie(r)
 }
 
 func validJSONContentType(r *http.Request) bool {
@@ -2347,22 +2748,41 @@ func (s *Server) hostAllowed(r *http.Request) bool {
 
 func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
+	fmtErr := errorFormatForRequest(r)
+	select {
+	case s.reqSem <- struct{}{}:
+		defer func() { <-s.reqSem }()
+	default:
+		setRetryAfter(w, time.Second)
+		writeFmtErr(w, fmtErr, 503, "server busy; try again", "overloaded")
+		return
+	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	if r.TLS != nil {
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 	}
+	for _, name := range []string{"Origin", "Sec-Fetch-Site", "Content-Type", "Authorization"} {
+		if len(r.Header.Values(name)) > 1 {
+			writeFmtErr(w, fmtErr, 400, "duplicate "+name+" header", "invalid_request")
+			return
+		}
+	}
+	if r.URL.IsAbs() {
+		writeFmtErr(w, fmtErr, 400, "absolute-form request target not allowed", "invalid_request")
+		return
+	}
 	if !s.hostAllowed(r) {
-		writeErr(w, 400, "host not allowed; set ALLOWED_HOSTS for a reverse proxy", "invalid_request")
+		writeFmtErr(w, fmtErr, 400, "host not allowed; set ALLOWED_HOSTS for a reverse proxy", "invalid_request")
 		return
 	}
 	if isUnsafeMethod(r.Method) {
 		if !sameOriginRequest(r) {
-			writeErr(w, 403, "cross-origin request rejected", "forbidden")
+			writeFmtErr(w, fmtErr, 403, "cross-origin request rejected", "forbidden")
 			return
 		}
 		if (strings.HasPrefix(path, "/api/") || path == "/mcp" || strings.HasPrefix(path, "/v1/")) && !validJSONContentType(r) {
-			writeErr(w, 415, "Content-Type must be application/json", "invalid_request")
+			writeFmtErr(w, fmtErr, 415, "Content-Type must be application/json", "invalid_request")
 			return
 		}
 	}
@@ -2372,10 +2792,18 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	case path == "/logout":
 		s.handleLogout(w, r)
 	case path == "/favicon.svg":
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		w.Header().Set("Content-Type", "image/svg+xml")
 		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'")
 		w.WriteHeader(200)
-		_, _ = w.Write(faviconSVG)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write(faviconSVG)
+		}
 	case path == "/favicon.ico":
 		http.Redirect(w, r, "/favicon.svg", http.StatusMovedPermanently)
 	case (path == "/license" || path == "/third-party-notices") && (r.Method == http.MethodGet || r.Method == http.MethodHead):
@@ -2385,6 +2813,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Cache-Control", "public, max-age=3600")
+		// Expose as a static header, allowing HEAD to end after the shared route path.
 		w.WriteHeader(200)
 		if r.Method == http.MethodGet {
 			_, _ = w.Write(body)
@@ -2396,17 +2825,30 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		}
 		writeHTML(w, 200, uiHTML)
 	case path == "/healthz":
-		writeJSON(w, 200, map[string]any{"status": "ok", "time": time.Now().Unix()})
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"status": "ok"})
 	case path == "/mcp":
-		p := s.principalFromRequest(r)
+		p, handled := s.principalFromRequest(w, r)
+		if handled {
+			return
+		}
 		if p == nil {
+			closeAfterResponse(w)
 			writeErr(w, 401, "login required", "unauthorized")
 			return
 		}
 		s.handleMCP(w, r, p)
 	case strings.HasPrefix(path, "/api/"):
-		p := s.principalFromRequest(r)
+		p, handled := s.principalFromRequest(w, r)
+		if handled {
+			return
+		}
 		if p == nil {
+			closeAfterResponse(w)
 			writeErr(w, 401, "login required", "unauthorized")
 			return
 		}
@@ -2414,7 +2856,7 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/v1/"):
 		s.handleV1(w, r)
 	default:
-		writeErr(w, 404, "not found", "not_found")
+		writeFmtErr(w, fmtErr, 404, "not found", "not_found")
 	}
 }
 
@@ -2459,6 +2901,9 @@ func main() {
 	if cfg.AdminPassword == "" {
 		log.Fatal("could not generate ADMIN_PASSWORD; set ADMIN_PASSWORD explicitly")
 	}
+	if len(cfg.AdminPassword) < 12 && !cfg.AdminPasswordGenerated {
+		log.Printf("WARNING: ADMIN_PASSWORD is shorter than 12 characters; use a strong password.")
+	}
 	if (cfg.TLSCert == "") != (cfg.TLSKey == "") {
 		log.Fatal("TLS_CERT and TLS_KEY must both be set")
 	}
@@ -2466,11 +2911,21 @@ func main() {
 		log.Fatalf("invalid PORT %q (must be 1-65535)", cfg.Port)
 	}
 	dataDir := filepath.Dir(cfg.DataFile)
-	masterKey, err := loadMasterKey(dataDir)
+	masterKey, legacyKey, err := loadMasterKeyWithLegacy(dataDir)
 	if err != nil {
 		log.Fatalf("master key: %v", err)
 	}
 	store, err := LoadStore(cfg.DataFile, masterKey)
+	if err != nil && len(legacyKey) > 0 {
+		// Older passphrase-derived data used unsalted SHA-256; migrate it to
+		// the salted KDF key now that master.salt exists.
+		if oldStore, oldErr := LoadStore(cfg.DataFile, legacyKey); oldErr == nil {
+			if migErr := oldStore.MigrateMasterKey(masterKey); migErr != nil {
+				log.Fatalf("master key migration: %v", migErr)
+			}
+			store, err = oldStore, nil
+		}
+	}
 	if err != nil {
 		log.Fatalf("load store: %v", err)
 	}
@@ -3438,7 +3893,7 @@ type streamWriterFactory func(w http.ResponseWriter, fl http.Flusher, att Attemp
 
 // streamCapture forwards SSE to the client while harvesting usage/content size.
 type streamCapture struct {
-	w          io.Writer
+	w          http.ResponseWriter
 	flusher    http.Flusher
 	promptEst  int64
 	pending    []byte
@@ -3452,6 +3907,7 @@ func newStreamCapture(w http.ResponseWriter, fl http.Flusher, promptEst int64) *
 }
 
 func (c *streamCapture) Write(p []byte) (int, error) {
+	setResponseWriteDeadline(c.w, responseWriteTimeout)
 	n, err := c.w.Write(p)
 	if c.flusher != nil {
 		c.flusher.Flush()
@@ -3581,7 +4037,9 @@ func (s *Server) tryStream(w http.ResponseWriter, r *http.Request, a *Attempt, s
 	} else {
 		sink = newStreamCapture(w, fl, promptEst)
 	}
-	if _, copyErr := io.CopyBuffer(sink, resp.Body, make([]byte, 8192)); copyErr != nil {
+	idleBody := newIdleReadCloser(resp.Body, s.cfg.UpstreamTimeout)
+	defer idleBody.Close()
+	if _, copyErr := io.CopyBuffer(sink, idleBody, make([]byte, 8192)); copyErr != nil {
 		return true, sink.Usage(), "error", 0, "stream interrupted: " + truncate(redactSecrets(copyErr.Error(), a.Snap.Secret), 160), 200, false
 	}
 	sink.finish()

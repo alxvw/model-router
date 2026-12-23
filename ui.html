@@ -237,10 +237,14 @@ tbody tr.model-hidden td{opacity:.45}
 tbody tr.model-hidden td:last-child{opacity:1}
 .tag.warn{background:var(--warn-bg);color:var(--warn)}
 .tag.bad{background:var(--bad-bg);color:var(--bad)}
-.meter{display:inline-block;width:78px;height:5px;background:var(--paper-sunk);vertical-align:middle;overflow:hidden}
-.meter>i{display:block;height:100%;background:var(--ink-soft);transition:width .35s cubic-bezier(.2,.7,.2,1)}
-.meter.warn>i{background:var(--warn)}
-.meter.bad>i{background:var(--bad)}
+.meter{appearance:none;-webkit-appearance:none;display:inline-block;width:78px;height:5px;padding:0;border:0;border-radius:0;background:var(--paper-sunk);vertical-align:middle;overflow:hidden}
+.meter::-webkit-progress-bar{background:var(--paper-sunk)}
+.meter::-webkit-progress-value{background:var(--ink-soft);transition:width .35s cubic-bezier(.2,.7,.2,1)}
+.meter::-moz-progress-bar{background:var(--ink-soft)}
+.meter.warn::-webkit-progress-value{background:var(--warn)}
+.meter.warn::-moz-progress-bar{background:var(--warn)}
+.meter.bad::-webkit-progress-value{background:var(--bad)}
+.meter.bad::-moz-progress-bar{background:var(--bad)}
 .meter-text{font-family:var(--font-mono);font-size:11.5px;color:var(--ink-soft);margin-left:7px;white-space:nowrap}
 .actions{display:flex;flex-wrap:wrap;gap:5px}
 .model-name-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
@@ -258,8 +262,10 @@ tbody tr.model-hidden td:last-child{opacity:1}
 .bench-table th:last-child,.bench-table td:last-child{padding-right:0}
 .bench-table tr.bench-missing td{color:var(--ink-faint)}
 .bench-speed{font-family:var(--font-mono);font-size:13px;font-weight:600}
-.bench-bar{display:inline-block;width:74px;height:5px;background:var(--paper-sunk);vertical-align:middle;margin-right:7px;overflow:hidden;border-radius:1px}
-.bench-bar>i{display:block;height:100%;background:var(--signal)}
+.bench-bar{appearance:none;-webkit-appearance:none;display:inline-block;width:74px;height:5px;padding:0;border:0;background:var(--paper-sunk);vertical-align:middle;margin-right:7px;overflow:hidden;border-radius:1px}
+.bench-bar::-webkit-progress-bar{background:var(--paper-sunk)}
+.bench-bar::-webkit-progress-value{background:var(--signal)}
+.bench-bar::-moz-progress-bar{background:var(--signal)}
 .bench-table tr.bench-missing .bench-bar{display:none}
 /* Fixed name + meta columns (set on .cols-2) so the bar track sits in the
    same column on every row and lines up vertically across both dashboard lists. */
@@ -267,7 +273,10 @@ tbody tr.model-hidden td:last-child{opacity:1}
 .rank-row:first-child{border-top:0}
 .rank-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .rank-track{height:5px;background:var(--paper-sunk)}
-.rank-fill{display:block;height:100%;background:var(--signal);transition:width .35s cubic-bezier(.2,.7,.2,1)}
+.rank-fill{appearance:none;-webkit-appearance:none;display:block;width:100%;height:5px;padding:0;margin:0;border:0;background:transparent}
+.rank-fill::-webkit-progress-bar{background:transparent}
+.rank-fill::-webkit-progress-value{background:var(--signal);transition:width .35s cubic-bezier(.2,.7,.2,1)}
+.rank-fill::-moz-progress-bar{background:var(--signal)}
 .rank-meta{font-family:var(--font-mono);font-size:11.5px;color:var(--ink-soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right}
 .copy{appearance:none;font-family:var(--font-mono);font-size:12px;color:var(--ink);background:var(--paper-sunk);border:1px solid var(--rule);border-radius:var(--radius);padding:2px 7px;cursor:pointer;text-align:left;max-width:100%;overflow-wrap:anywhere;transition:border-color .12s,background-color .12s}
 .copy:hover{border-color:var(--ink)}
@@ -419,7 +428,7 @@ pre{margin:0;padding:16px 18px;font-family:var(--font-mono);font-size:12.5px;lin
 :root[data-theme="glass"] .tag{border-radius:999px}
 :root[data-theme="glass"] .copy{border-radius:10px;background:color-mix(in srgb,var(--paper) 38%,transparent);border-color:color-mix(in srgb,var(--ink) 15%,transparent);color:var(--ink)}
 :root[data-theme="glass"] .meter,:root[data-theme="glass"] .rank-track,:root[data-theme="glass"] .bench-bar{background:color-mix(in srgb,var(--ink) 14%,transparent)}
-:root[data-theme="glass"] .meter>i,:root[data-theme="glass"] .rank-fill,:root[data-theme="glass"] .bench-bar>i{background:var(--signal)}
+:root[data-theme="glass"] .meter::-webkit-progress-value,:root[data-theme="glass"] .meter::-moz-progress-bar,:root[data-theme="glass"] .rank-fill::-webkit-progress-value,:root[data-theme="glass"] .bench-bar::-webkit-progress-value{background:var(--signal)}
 :root[data-theme="glass"] .bench-panel{background:color-mix(in srgb,var(--paper) 30%,transparent);border-color:color-mix(in srgb,var(--ink) 14%,transparent);border-radius:14px}
 :root[data-theme="glass"] .bench-detail td{background:color-mix(in srgb,var(--ink) 4%,transparent)}
 :root[data-theme="glass"] .empty{color:var(--ink-soft)}
@@ -453,7 +462,7 @@ dialog.ui-dialog.theme-editor-dialog{width:min(540px,calc(100vw - 32px));max-wid
 .theme-pick:hover{border-color:var(--ink-faint)}
 .theme-pick:active{transform:scale(.99)}
 .theme-pick[aria-pressed="true"]{border-color:var(--signal);box-shadow:0 0 0 1px var(--signal)}
-.theme-preview{display:block;height:46px;border-radius:8px;border:1px solid rgba(128,128,128,.25)}
+.theme-preview{display:block;width:100%;height:46px;border-radius:8px;border:1px solid rgba(128,128,128,.25)}
 .theme-card-name{display:block;font-weight:600;font-size:13px;line-height:1.25;overflow-wrap:break-word}
 .theme-card-sub{display:block;font-size:11.5px;color:var(--ink-soft);margin-top:1px}
 .theme-edit{position:absolute;top:6px;right:6px;z-index:1;padding:2px 7px;font-size:11px;background:var(--paper-raised);opacity:.94}
@@ -1178,20 +1187,20 @@ function applyMode(next, persist) {
   mode = MODE_IDS.includes(next) ? next : "auto";
   applyAppearance(persist);
 }
-function themeSwatchStyle(def) {
+function themeSwatchSVG(def) {
   const eff = effectiveMode();
   const p = def.custom ? def.tokens[eff] : (BASE_PALETTES[def.id] || BASE_PALETTES.classic)[eff];
   if (def.base === "glass") {
-    return `background:radial-gradient(circle at 24% 18%,${p.signal},transparent 58%),radial-gradient(circle at 80% 30%,${p.accent},transparent 52%),${p.paper};border-color:${p.rule}`;
+    return `<svg class="theme-preview" viewBox="0 0 120 46" preserveAspectRatio="none" aria-hidden="true"><rect width="120" height="46" fill="${esc(p.paper)}"/><circle cx="28" cy="8" r="34" fill="${esc(p.signal)}" fill-opacity=".78"/><circle cx="96" cy="14" r="30" fill="${esc(p.accent)}" fill-opacity=".68"/></svg>`;
   }
-  return `background:linear-gradient(135deg,${p.paper} 0 34%,${p.raised} 34% 56%,${p.signal} 56% 76%,${p.accent} 76% 100%);border-color:${p.rule}`;
+  return `<svg class="theme-preview" viewBox="0 0 120 46" preserveAspectRatio="none" aria-hidden="true"><rect width="120" height="46" fill="${esc(p.paper)}"/><rect x="41" width="26" height="46" fill="${esc(p.raised)}"/><rect x="67" width="24" height="46" fill="${esc(p.signal)}"/><rect x="91" width="29" height="46" fill="${esc(p.accent)}"/></svg>`;
 }
 function themeCardHTML(t) {
   const selected = theme === t.id;
   const label = t.custom ? "Custom · " + (BUILTIN_THEMES.find((b) => b.id === t.base)?.name || t.base) : t.sub;
   return `<div class="theme-card">
     <button type="button" class="theme-pick" data-theme-pick="${esc(t.id)}" aria-pressed="${selected}">
-      <span class="theme-preview" style="${themeSwatchStyle(t)}"></span>
+      ${themeSwatchSVG(t)}
       <span class="theme-card-name">${esc(t.name)}</span>
       <span class="theme-card-sub">${esc(label)}</span>
     </button>
@@ -1393,10 +1402,10 @@ function tag(s) {
 
 function meter(used, limit) {
   const u = Number(used || 0), l = Number(limit || 0);
-  if (!l) return `<span class="meter"><i style="width:4%"></i></span><span class="meter-text">${fmtTok(u)} / unlimited</span>`;
+  if (!l) return `<progress class="meter" max="100" value="4"></progress><span class="meter-text">${fmtTok(u)} / unlimited</span>`;
   const pct = Math.min(100, Math.round(100 * u / l));
   const cls = pct >= 100 ? "bad" : pct >= 80 ? "warn" : "";
-  return `<span class="meter ${cls}"><i style="width:${pct}%"></i></span><span class="meter-text">${fmtTok(u)} / ${fmtTok(l)}</span>`;
+  return `<progress class="meter ${cls}" max="100" value="${pct}"></progress><span class="meter-text">${fmtTok(u)} / ${fmtTok(l)}</span>`;
 }
 
 function hbars(el, rows) {
@@ -1405,7 +1414,7 @@ function hbars(el, rows) {
   el.innerHTML = rows.map((r) => {
     const pct = Math.max(2, Math.round(100 * r.tokens / max));
     const meta = `${fmtTok(r.tokens)} tok, ${fmt(r.requests)} req`;
-    return `<div class="rank-row"><span class="rank-name" title="${esc(r.name)}">${esc(r.name)}</span><span class="rank-track"><span class="rank-fill" style="width:${pct}%"></span></span><span class="rank-meta" title="${esc(meta)}">${meta}</span></div>`;
+    return `<div class="rank-row"><span class="rank-name" title="${esc(r.name)}">${esc(r.name)}</span><span class="rank-track"><progress class="rank-fill" max="100" value="${pct}"></progress></span><span class="rank-meta" title="${esc(meta)}">${meta}</span></div>`;
   }).join("");
 }
 
@@ -1878,7 +1887,7 @@ function renderModels(models) {
       ? `<button type="button" class="exp-btn" data-act="mexpand" data-id="${esc(m.canonical)}" aria-expanded="${expanded}" aria-label="${expanded ? "Hide" : "Show"} provider benchmarks for ${esc(m.display_id)}">${expanded ? "▾" : "▸"}</button>`
       : "";
     rows.push(`<tr class="model-row${m.hidden ? " model-hidden" : ""}" data-canonical="${esc(m.canonical)}"><td><div class="model-name-row">${expBtn}<button type="button" class="copy" data-copy="${esc(m.display_id)}" title="Select to copy this model id">${esc(m.display_id)}</button>${hiddenTag}</div></td>
-      <td><span class="meter ${cls}"><i style="width:${pct}%"></i></span><span class="meter-text">${m.available}/${m.total}</span></td>
+      <td><progress class="meter ${cls}" max="100" value="${pct}"></progress><span class="meter-text">${m.available}/${m.total}</span></td>
       <td>${checks}</td>
       <td>${esc(providerText)}</td>
       <td>${bench}</td><td><div class="actions">${benchBtn}${visBtn}</div></td></tr>`);
@@ -1898,7 +1907,7 @@ function renderBenchPanel(m, benches, benchCount) {
     return `<tr class="${has ? "" : "bench-missing"}">
       <td><b>${esc(b.provider_name || b.provider)}</b></td>
       <td>${b.available ? `<span class="tag ok">available</span>` : `<span class="tag neutral">unavailable</span>`}</td>
-      <td class="num">${has ? `<span class="bench-bar"><i style="width:${pct}%"></i></span><span class="bench-speed">${fmtTps(b.tps)} tok/s</span>${fastest ? ` <span class="tag ok">fastest</span>` : ""}` : `<span class="tag neutral">not benchmarked</span>`}</td>
+      <td class="num">${has ? `<progress class="bench-bar" max="100" value="${pct}"></progress><span class="bench-speed">${fmtTps(b.tps)} tok/s</span>${fastest ? ` <span class="tag ok">fastest</span>` : ""}` : `<span class="tag neutral">not benchmarked</span>`}</td>
       <td class="num">${has ? `${fmt(b.ttft_ms)} ms` : "–"}</td>
       <td class="num">${has ? esc(when(b.at)) : "–"}</td>
     </tr>`;
@@ -2151,7 +2160,7 @@ async function loadAll() {
 }
 
 function show(view, push) {
-  if (!titles[view]) view = "dashboard";
+  if (!Object.prototype.hasOwnProperty.call(titles, view)) view = "dashboard";
   document.body.dataset.view = view;
   for (const btn of $("nav").querySelectorAll("button")) {
     if (btn.dataset.view === view) btn.setAttribute("aria-current", "page");

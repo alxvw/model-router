@@ -494,7 +494,7 @@ func (s *Store) ExportConfig() ([]byte, error) {
 		if enc == "" {
 			continue
 		}
-		plain, err := decryptSecret(s.masterKey, enc)
+		plain, err := decryptSecretFor(s.masterKey, enc, out.UpstreamKeys[i].ID)
 		if err != nil {
 			return nil, fmt.Errorf("decrypt provider key %s: %w", out.UpstreamKeys[i].ID, err)
 		}
@@ -570,7 +570,7 @@ func (s *Store) ImportConfig(data []byte) error {
 			cp.Status = "unknown"
 		}
 		cp.Status = truncate(cp.Status, 32)
-		enc, err := encryptSecret(s.masterKey, bu.Secret)
+		enc, err := encryptSecretFor(s.masterKey, bu.Secret, cp.ID)
 		if err != nil {
 			return err
 		}
@@ -632,8 +632,13 @@ func (s *Store) ImportConfig(data []byte) error {
 		}
 		switch cp.KDF {
 		case "":
-			// legacy salted iterated SHA-256 (bounded by accountIterationsMax above)
+			if cp.Iterations < passwordIterations {
+				return fmt.Errorf("account %q has invalid password metadata", cp.Username)
+			}
 		case accountKDFLegacy:
+			if cp.Iterations < passwordIterations {
+				return fmt.Errorf("account %q has invalid password metadata", cp.Username)
+			}
 		case accountKDFPBKDF2:
 			if cp.Iterations < 100000 {
 				return fmt.Errorf("account %q has invalid password metadata", cp.Username)
@@ -1520,7 +1525,7 @@ func LoadStore(path string, masterKey []byte) (*Store, error) {
 	// Migrate any legacy plaintext secrets to ciphertext, then drop them.
 	for _, k := range s.data.Upstream {
 		if k.SecretLegacy != "" {
-			enc, err := encryptSecret(masterKey, k.SecretLegacy)
+			enc, err := encryptSecretFor(masterKey, k.SecretLegacy, k.ID)
 			if err != nil {
 				return nil, err
 			}
@@ -1556,9 +1561,17 @@ func LoadStore(path string, masterKey []byte) (*Store, error) {
 		if k == nil || k.SecretEnc == "" {
 			continue
 		}
-		plain, err := decryptSecret(masterKey, k.SecretEnc)
+		plain, err := decryptSecretFor(masterKey, k.SecretEnc, k.ID)
 		if err != nil {
 			return nil, fmt.Errorf("cannot decrypt provider key %s: check MODELROUTER_MASTER_KEY/master.key: %w", k.ID, err)
+		}
+		if strings.HasPrefix(k.SecretEnc, secretPrefix) {
+			enc, err := encryptSecretFor(masterKey, plain, k.ID)
+			if err != nil {
+				return nil, err
+			}
+			k.SecretEnc = enc
+			s.dirty = true // migrate legacy v1 ciphertext to AAD-bound v2
 		}
 		if want := last4(plain); k.Last4 != want {
 			k.Last4 = want // clear old full-short-secret masks on load
@@ -1866,11 +1879,35 @@ func snapshotStoreFileLocked(d *storeFile) storeFile {
 }
 
 func (s *Store) decrypt(k *UpstreamKey) string {
-	pt, err := decryptSecret(s.masterKey, k.SecretEnc)
+	pt, err := decryptSecretFor(s.masterKey, k.SecretEnc, k.ID)
 	if err != nil {
 		return ""
 	}
 	return pt
+}
+
+// MigrateMasterKey re-encrypts provider secrets under newKey (startup migration
+// for passphrase-derived master keys, without changing the data format).
+func (s *Store) MigrateMasterKey(newKey []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, k := range s.data.Upstream {
+		if k == nil || k.SecretEnc == "" {
+			continue
+		}
+		plain, err := decryptSecretFor(s.masterKey, k.SecretEnc, k.ID)
+		if err != nil {
+			return fmt.Errorf("decrypt provider key %s during master-key migration: %w", k.ID, err)
+		}
+		enc, err := encryptSecretFor(newKey, plain, k.ID)
+		if err != nil {
+			return err
+		}
+		k.SecretEnc = enc
+	}
+	s.masterKey = newKey
+	s.dirty = true
+	return nil
 }
 
 // ---------- Snapshots (safe to use outside the lock) ----------
@@ -1972,12 +2009,13 @@ func (s *Store) AddUpstream(label, provider, secret, baseURL string, tokenLimit,
 	if len(label) > 120 || tokenLimit < 0 || requestLimit < 0 {
 		return nil, errors.New("invalid label or negative limit")
 	}
-	enc, err := encryptSecret(s.masterKey, secret)
+	id := newID()
+	enc, err := encryptSecretFor(s.masterKey, secret, id)
 	if err != nil {
 		return nil, err
 	}
 	k := &UpstreamKey{
-		ID: newID(), Label: label, Provider: provider, SecretEnc: enc,
+		ID: id, Label: label, Provider: provider, SecretEnc: enc,
 		Last4: last4(secret), BaseURL: baseURL, Enabled: true,
 		TokenLimit: tokenLimit, RequestLimit: requestLimit, Status: "unknown",
 		CreatedAt: time.Now().Unix(),
@@ -2408,6 +2446,37 @@ func (s *Store) SetAccountRole(id, role string) bool {
 	for _, a := range s.data.Accounts {
 		if a.ID == id && validRole(role) {
 			a.Role = role
+			s.dirty = true
+			return true
+		}
+	}
+	return false
+}
+
+// UpgradeAccountPassword rehashes a legacy/weak account password after a
+// successful login without revoking existing sessions.
+func (s *Store) UpgradeAccountPassword(id, password string) bool {
+	if len(password) < 8 || len(password) > 1024 {
+		return false
+	}
+	salt, err := randomToken("", 16)
+	if err != nil {
+		return false
+	}
+	saltBytes, err := hex.DecodeString(salt)
+	if err != nil {
+		return false
+	}
+	passHash := hex.EncodeToString(pbkdf2SHA256([]byte(password), saltBytes, pbkdf2Iterations, 32))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, a := range s.data.Accounts {
+		if a.ID == id {
+			if a.KDF == accountKDFPBKDF2 && a.Iterations >= pbkdf2Iterations {
+				return false
+			}
+			a.Salt, a.PassHash = salt, passHash
+			a.Iterations, a.KDF = pbkdf2Iterations, accountKDFPBKDF2
 			s.dirty = true
 			return true
 		}

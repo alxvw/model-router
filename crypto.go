@@ -18,7 +18,10 @@ import (
 	"strings"
 )
 
-const secretPrefix = "enc:v1:"
+const (
+	secretPrefix   = "enc:v1:"
+	secretPrefixV2 = "enc:v2:"
+)
 
 func randomToken(prefix string, nBytes int) (string, error) {
 	b := make([]byte, nBytes)
@@ -33,23 +36,38 @@ func hashKey(key string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+const minMaskSecretLen = 12
+
 func last4(s string) string {
-	if len(s) <= 4 {
-		return "" // never store/return a short secret in full
+	if len(s) < minMaskSecretLen {
+		return "" // never store/return most of a short secret
 	}
 	return s[len(s)-4:]
 }
 
 // loadMasterKey resolves the AES-256 key used for provider secrets: the
-// MODELROUTER_MASTER_KEY env (64 hex chars, or any passphrase hashed with
-// SHA-256), else master.key beside the data file, generated once at 0600.
+// MODELROUTER_MASTER_KEY env (64 hex chars, or passphrase stretched with
+// PBKDF2-HMAC-SHA256 and master.salt), else master.key beside the data file,
+// generated once at 0600.
 func loadMasterKey(dataDir string) ([]byte, error) {
+	key, _, err := loadMasterKeyWithLegacy(dataDir)
+	return key, err
+}
+
+// loadMasterKeyWithLegacy also returns the legacy unsalted-SHA-256 passphrase
+// key (when env uses a passphrase) so existing ciphertexts can be migrated.
+func loadMasterKeyWithLegacy(dataDir string) ([]byte, []byte, error) {
 	if v := strings.TrimSpace(os.Getenv("MODELROUTER_MASTER_KEY")); v != "" {
 		if b, err := hex.DecodeString(v); err == nil && len(b) == 32 {
-			return b, nil
+			return b, nil, nil
 		}
-		sum := sha256.Sum256([]byte(v))
-		return sum[:], nil
+		salt, err := loadOrCreateMasterSalt(dataDir)
+		if err != nil {
+			return nil, nil, err
+		}
+		key := pbkdf2SHA256([]byte(v), salt, pbkdf2Iterations, 32)
+		legacy := sha256.Sum256([]byte(v))
+		return key, legacy[:], nil
 	}
 	path := filepath.Join(dataDir, "master.key")
 	readKey := func() ([]byte, error) {
@@ -77,26 +95,88 @@ func loadMasterKey(dataDir string) ([]byte, error) {
 	}
 	raw, err := readKey()
 	if err == nil {
+		return raw, nil, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, err
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, nil, err
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			raw, err := readKey()
+			return raw, nil, err
+		}
+		return nil, nil, err
+	}
+	_, werr := f.WriteString(hex.EncodeToString(key) + "\n")
+	if werr == nil {
+		werr = f.Sync()
+	}
+	cerr := f.Close()
+	if werr != nil {
+		_ = os.Remove(path)
+		return nil, nil, werr
+	}
+	if cerr != nil {
+		return nil, nil, cerr
+	}
+	return key, nil, nil
+}
+
+func loadOrCreateMasterSalt(dataDir string) ([]byte, error) {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(dataDir, "master.salt")
+	readSalt := func() ([]byte, error) {
+		fi, err := os.Lstat(path)
+		if err != nil {
+			return nil, err
+		}
+		if !fi.Mode().IsRegular() {
+			return nil, fmt.Errorf("master salt %s is not a regular file", path)
+		}
+		if fi.Mode().Perm()&0o077 != 0 {
+			if err := os.Chmod(path, 0o600); err != nil {
+				return nil, fmt.Errorf("secure master salt %s: %w", path, err)
+			}
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		raw, derr := hex.DecodeString(strings.TrimSpace(string(b)))
+		if derr != nil || len(raw) != 16 {
+			return nil, fmt.Errorf("master salt file %s is corrupt", path)
+		}
 		return raw, nil
+	}
+	salt, err := readSalt()
+	if err == nil {
+		return salt, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	key := make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+	salt = make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
 		return nil, err
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		if errors.Is(err, os.ErrExist) {
-			return readKey()
+			return readSalt()
 		}
 		return nil, err
 	}
-	_, werr := f.WriteString(hex.EncodeToString(key) + "\n")
+	_, werr := f.WriteString(hex.EncodeToString(salt) + "\n")
 	if werr == nil {
 		werr = f.Sync()
 	}
@@ -108,7 +188,7 @@ func loadMasterKey(dataDir string) ([]byte, error) {
 	if cerr != nil {
 		return nil, cerr
 	}
-	return key, nil
+	return salt, nil
 }
 
 func newGCM(masterKey []byte) (cipher.AEAD, error) {
@@ -119,8 +199,13 @@ func newGCM(masterKey []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(block)
 }
 
-// encryptSecret returns "enc:v1:" + base64url(nonce || ciphertext || tag).
+// encryptSecret returns legacy "enc:v1:" + base64url(nonce || ciphertext || tag).
+// New provider secrets use encryptSecretFor with record AAD.
 func encryptSecret(masterKey []byte, plain string) (string, error) {
+	return encryptSecretV1(masterKey, plain)
+}
+
+func encryptSecretV1(masterKey []byte, plain string) (string, error) {
 	gcm, err := newGCM(masterKey)
 	if err != nil {
 		return "", err
@@ -133,15 +218,45 @@ func encryptSecret(masterKey []byte, plain string) (string, error) {
 	return secretPrefix + base64.RawURLEncoding.EncodeToString(sealed), nil
 }
 
+// encryptSecretFor binds ciphertext to the provider record id via AEAD AAD.
+func encryptSecretFor(masterKey []byte, plain, context string) (string, error) {
+	gcm, err := newGCM(masterKey)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	aad := []byte("model-router-provider:v2:" + context)
+	sealed := gcm.Seal(nonce, nonce, []byte(plain), aad)
+	return secretPrefixV2 + base64.RawURLEncoding.EncodeToString(sealed), nil
+}
+
 func decryptSecret(masterKey []byte, stored string) (string, error) {
-	if !strings.HasPrefix(stored, secretPrefix) {
+	if strings.HasPrefix(stored, secretPrefixV2) {
+		return "", errors.New("v2 ciphertext requires record context")
+	}
+	return decryptSecretFor(masterKey, stored, "")
+}
+
+func decryptSecretFor(masterKey []byte, stored, context string) (string, error) {
+	var b64 string
+	var aad []byte
+	switch {
+	case strings.HasPrefix(stored, secretPrefixV2):
+		b64 = strings.TrimPrefix(stored, secretPrefixV2)
+		aad = []byte("model-router-provider:v2:" + context)
+	case strings.HasPrefix(stored, secretPrefix):
+		b64 = strings.TrimPrefix(stored, secretPrefix)
+	default:
 		return "", errors.New("missing secret prefix")
 	}
 	gcm, err := newGCM(masterKey)
 	if err != nil {
 		return "", err
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(stored, secretPrefix))
+	raw, err := base64.RawURLEncoding.DecodeString(b64)
 	if err != nil {
 		return "", err
 	}
@@ -149,7 +264,7 @@ func decryptSecret(masterKey []byte, stored string) (string, error) {
 		return "", errors.New("ciphertext too short")
 	}
 	nonce, ct := raw[:gcm.NonceSize()], raw[gcm.NonceSize():]
-	plain, err := gcm.Open(nil, nonce, ct, nil)
+	plain, err := gcm.Open(nil, nonce, ct, aad)
 	if err != nil {
 		return "", err
 	}
@@ -216,7 +331,7 @@ func pbkdf2SHA256(password, salt []byte, iterations, keyLen int) []byte {
 }
 
 func deriveBackupKey(kdf, password string, salt []byte, iterations int) ([]byte, error) {
-	if iterations <= 0 || iterations > configBackupIterLimit {
+	if iterations < passwordIterations || iterations > configBackupIterLimit {
 		return nil, errors.New("invalid backup key derivation parameters")
 	}
 	switch kdf {
@@ -285,7 +400,7 @@ func decryptConfigBackup(password, blob string) ([]byte, error) {
 		return nil, bad
 	}
 	ct, err := base64.RawURLEncoding.DecodeString(env.Data)
-	if err != nil {
+	if err != nil || len(ct) < 16 {
 		return nil, bad
 	}
 	key, err := deriveBackupKey(env.KDF, password, salt, env.Iterations)

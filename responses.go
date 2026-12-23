@@ -490,6 +490,7 @@ func (wr *responsesStreamWriter) event(name string, payload map[string]any) {
 	}
 	payload["type"] = name
 	b, _ := json.Marshal(payload)
+	setResponseWriteDeadline(wr.w, responseWriteTimeout)
 	if _, err := fmt.Fprintf(wr.w, "event: %s\ndata: %s\n\n", name, b); err != nil {
 		wr.err, wr.dead = err, true
 		return
